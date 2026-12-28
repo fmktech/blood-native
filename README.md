@@ -8,7 +8,9 @@ to WebAssembly.
 **This is a proof of concept, not a framework yet.** It holds one app, a 5x5 Lights Out game called Blood Lights, and the three hosts it
 runs on. Blood itself is pre-alpha; this repository is pinned to 0.0.25. It is not affiliated with the Blood project.
 
-<img src="docs/android.png" width="260" alt="Blood Lights on an Android emulator: a 5x5 board of red and dark cells">
+[![Blood Lights being played on an iOS simulator, an Android emulator and in a browser, side by side](docs/video/ios-android-web.gif)](docs/video/ios-android-web.mp4)
+
+The same `lights/` and `app/` code on all three. Boards differ because each game starts at random. Click for the full-size video.
 
 ## What is shared
 
@@ -59,3 +61,7 @@ If Blood reports `dlopen refused` for an Intel Homebrew LLVM, set `BLOOD_CC="$(x
 - On Android, Back, a force stop or swiping the app away loses the game, and screen readers see nothing.
 - The web version does not save the game: reloading the page starts a new one. It was tested in Chromium only.
 - iOS and Android have only run in a simulator and an emulator, not on phones.
+
+## License
+
+[MIT](LICENSE). Blood and its platform hosts are downloaded at build time and keep their own licence.
