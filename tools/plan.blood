@@ -1,0 +1,182 @@
+/// Pure argv plans: every child process the tool runs, as data. Nothing here starts a process;
+/// argv[0] is the program and the rest are its arguments, never a shell string.
+namespace bloodtools.plan
+
+/// One child process: a label for messages, the directory it runs in and its argv.
+pub struct Step {
+    pub label: str,
+    pub cwd: str,
+    pub argv: Vec<str>,
+}
+
+/// The bundle id the game installs under. Must match the Info.plist from `plist.bloodlights()`.
+pub const BUNDLE_ID: str = "dev.local.bloodlights"
+/// The app's executable name inside the .app directory.
+pub const APP_NAME: str = "BloodLights"
+/// The Blood compiler release this project is pinned to.
+pub const BLOOD_VERSION: str = "0.0.25"
+
+/// The upstream Objective-C files that the host links against, relative to vendor/blood/pkg/ui.
+/// BloodViewController.m is the adapter that bridges the Blood app to UIKit.
+pub const HOST_SOURCES: [str; 2] = ["ios/BloodViewController.m", "mac/metal_mac.m"]
+
+/// Frameworks the host links against.
+pub const FRAMEWORKS: [str; 9] = [
+    "UIKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics",
+    "ImageIO", "UniformTypeIdentifiers", "CoreVideo", "IOSurface",
+]
+
+/// A platform the game is built for.
+pub struct Target {
+    /// Blood's --target triple, e.g. ios-sim-arm64.
+    blood: str,
+    /// clang's -target triple, e.g. arm64-apple-ios17.4-simulator.
+    clang: str,
+    /// The SDK name for xcrun --sdk.
+    sdk: str,
+    /// Build output directory for this target, relative to the repository root.
+    out: str,
+}
+
+pub fn simulator(root: str) -> Target {
+    Target {
+        blood: "ios-sim-arm64",
+        clang: "arm64-apple-ios17.4-simulator",
+        sdk: "iphonesimulator",
+        out: "${root}/build/sim",
+    }
+}
+
+pub fn device(root: str) -> Target {
+    Target {
+        blood: "ios-arm64",
+        clang: "arm64-apple-ios17.4",
+        sdk: "iphoneos",
+        out: "${root}/build/device",
+    }
+}
+
+/// `words` as a new argv. Each element is copied.
+pub fn words(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for p in parts {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// `a` followed by `b`, in one argv.
+pub fn joined(move a: Vec<str>, move b: Vec<str>) -> Vec<str> {
+    let mut_a = a
+    for p in b {
+        mut_a.push(p.clone())
+    }
+    mut_a
+}
+
+/// The shape of a step: label, cwd and argv.
+pub fn step(move label: str, move cwd: str, move argv: Vec<str>) -> Step {
+    Step { label, cwd, argv }
+}
+
+/// The Blood library for the target: `blood build bloodhost --emit staticlib`, which also writes
+/// the header the Objective-C side includes.
+pub fn blood_staticlib(blood: str, root: str, t: Target) -> Step {
+    let argv = words([
+        blood.clone(), "build", "bloodhost", "--emit", "staticlib", "--target", t.blood.clone(),
+        "--emit-header", "${t.out}/BloodApp.h", "-o", "${t.out}/libbloodapp.a",
+    ])
+    step("Building the Blood static library for ${t.blood}", root.clone(), argv)
+}
+
+/// The sources of the upstream UI host, as paths under `ui`.
+pub fn host_sources(ui: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for s in HOST_SOURCES {
+        out.push("${ui}/${s}")
+    }
+    out
+}
+
+/// Compiles the host sources and links them with the Blood library into the executable at
+/// `exe`. Run from the repository root.
+pub fn link_app(root: str, t: Target, ui: str, exe: str) -> Step {
+    let head = words([
+        "xcrun", "--sdk", t.sdk.clone(), "clang", "-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-target", t.clang.clone(), "-I", t.out.clone(), "-I", ui.clone(), "-I", "${ui}/ios", "-I", "${ui}/mac",
+        "-Wl,-e,_blood_app_main",
+    ])
+    let argv = joined(move head, host_sources(ui))
+    argv.push("${t.out}/libbloodapp.a")
+    for f in FRAMEWORKS {
+        argv.push("-framework")
+        argv.push(f.clone())
+    }
+    argv.push("-o")
+    argv.push(exe.clone())
+    step("Compiling the host and linking", root.clone(), argv)
+}
+
+/// `xcrun ARGS...`.
+pub fn xcrun(args: [str]) -> Vec<str> {
+    let out = words(["xcrun"])
+    for a in args {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// The `.xctestrun` file that xcodebuild reads: runs the test bundle inside the runner app, with
+/// the screenshot directory passed in the environment.
+pub fn xctestrun(out: str) -> str {
+    let shot = plist_escape(out)
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    text.push("<plist version=\"1.0\"><dict><key>TapTests</key><dict>\n")
+    text.push("<key>IsUITestBundle</key><true/>\n<key>IsXCTRunnerHostedTestBundle</key><true/>\n")
+    text.push("<key>TestHostBundleIdentifier</key><string>${BUNDLE_ID}.uitest.runner</string>\n")
+    text.push("<key>TestHostPath</key><string>__TESTROOT__/TapTests-Runner.app</string>\n")
+    text.push("<key>UITargetAppPath</key><string>__TESTROOT__/TapTests-Runner.app</string>\n")
+    text.push("<key>TestBundlePath</key><string>__TESTHOST__/PlugIns/TapTests.xctest</string>\n")
+    text.push("<key>TestingEnvironmentVariables</key><dict>\n")
+    text.push("<key>DYLD_FRAMEWORK_PATH</key><string>__PLATFORMS__/iPhoneSimulator.platform/Developer/Library/Frameworks</string>\n")
+    text.push("<key>DYLD_LIBRARY_PATH</key><string>__PLATFORMS__/iPhoneSimulator.platform/Developer/usr/lib</string>\n")
+    text.push("<key>SHOT_DIR</key><string>${shot}</string>\n")
+    text.push("</dict></dict></dict></plist>\n")
+    text
+}
+
+fn plist_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Where the UI test bundle is built: the repository, the Xcode platform directory, the build
+/// output and the bundle directory.
+pub struct TestPaths {
+    root: str,
+    dev: str,
+    out: str,
+    bundle: str,
+}
+
+/// swiftc for the UI test bundle, from uitest/TapTests.swift, into `bundle/TapTests`.
+pub fn swift_tests(p: TestPaths) -> Vec<str> {
+    let root = p.root
+    let dev = p.dev
+    let out = p.out
+    let bundle = p.bundle
+    xcrun(["--sdk", "iphonesimulator", "swiftc", "-swift-version", "5", "-j2",
+        "-target", "arm64-apple-ios17.4-simulator", "-module-name", "TapTests",
+        "-emit-library", "-Xlinker", "-bundle", "-module-cache-path", "${out}/modules",
+        "-F", "${dev}/Library/Frameworks", "-I", "${dev}/usr/lib", "-L", "${dev}/usr/lib",
+        "-framework", "XCTest", "${root}/uitest/TapTests.swift", "-o", "${bundle}/TapTests"])
+}
+
+/// xcodebuild that runs the prepared .xctestrun on the simulator with the UDID.
+pub fn xcodebuild_test(out: str, udid: str) -> Vec<str> {
+    words([
+        "xcodebuild", "test-without-building", "-xctestrun", "${out}/TapTests.xctestrun",
+        "-destination", "id=${udid}", "-derivedDataPath", "${out}/derived",
+        "-resultBundlePath", "${out}/result.xcresult",
+        "-parallel-testing-enabled", "NO", "-jobs", "2",
+    ])
+}

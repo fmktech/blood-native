@@ -1,0 +1,36 @@
+/// The game session behind a screen: the `ui` surface and the model. `bloodhost.screen` drives it;
+/// nothing here knows UIKit.
+namespace bloodhost.ios
+
+priv struct Session { surface: ui.ios.Surface<bloodlights.Msg>, model: bloodlights.Model }
+
+/// Starts a session from the bytes `save` last returned, or from nothing on first launch.
+pub fn open(snapshot: [u8]) -> u64 {
+    std.hot.box_new<Session>(Session {
+        surface: ui.ios.Surface.new<bloodlights.Msg>(256, .Dark)
+        model: bloodlights.Model.restore(snapshot)
+    })
+}
+
+pub fn close(session: u64) -> bool { std.hot.try_box_drop<Session>(session) }
+
+/// Routes one event, presents a frame to `screen` if one is due, and returns `ui.ios.REQ_*` bits.
+pub fn event(session: u64, screen: u64, ev: ui.engine.HostEvent, reduce_motion: bool) -> u32 needs { ui.WindowHost } {
+    std.hot.try_with_box_mut<Session, u32>(session, { mut s =>
+        s.surface.window.prefer(if reduce_motion { .Reduced } else { .Full })
+        s.model.observe(ev.t_ns)
+        // `dirty` is cleared after every event, so here it means `observe` changed the game.
+        if s.model.dirty { s.surface.window.invalidate() }
+        ui.ios.route(mut s.surface.window, mut s.model, ev)
+        s.surface.frame(s.model, screen)
+        let dirty = s.model.take_dirty()
+        s.surface.requests(0, dirty)
+    }) ?? 0
+}
+
+/// The bytes that restore this game, or `.None` when there is no such session or no game yet.
+pub fn save(session: u64) -> Option<Vec<u8>> {
+    std.hot.try_with_box_mut<Session, Option<Vec<u8>>>(session, { mut s =>
+        if s.model.ready { .Some(s.model.game.encode()) } else { .None }
+    }) ?? .None
+}

@@ -1,0 +1,134 @@
+/// Tests for the pure parts of bloodtools: the Info.plist text, the argv plans, simctl's JSON
+/// reading and the option parser. Nothing here starts a process or touches a file.
+namespace bloodtools.tools_tests
+
+/// A cut-down `xcrun simctl list -j`: one available runtime that is newer than 17.4, one
+/// unavailable newer one, an iPhone device type list and one device named like the game.
+const LISTING: str = "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-3\":[{\"name\":\"BloodLights Tools\",\"udid\":\"AAAA-1\",\"isAvailable\":true,\"state\":\"Shutdown\"},{\"name\":\"Other\",\"udid\":\"BBBB-2\",\"isAvailable\":false,\"state\":\"Shutdown\"}]},\"runtimes\":[{\"identifier\":\"com.apple.CoreSimulator.SimRuntime.iOS-17-4\",\"platform\":\"iOS\",\"version\":\"17.4\",\"isAvailable\":true},{\"identifier\":\"com.apple.CoreSimulator.SimRuntime.iOS-26-3\",\"platform\":\"iOS\",\"version\":\"26.3.1\",\"isAvailable\":true},{\"identifier\":\"com.apple.CoreSimulator.SimRuntime.iOS-27-0\",\"platform\":\"iOS\",\"version\":\"27.0\",\"isAvailable\":false},{\"identifier\":\"com.apple.CoreSimulator.SimRuntime.xrOS-2-0\",\"platform\":\"xrOS\",\"version\":\"2.0\",\"isAvailable\":true}],\"devicetypes\":[{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPad-Pro\",\"productFamily\":\"iPad\",\"name\":\"iPad Pro\"},{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\",\"productFamily\":\"iPhone\",\"name\":\"iPhone 16\"},{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-17\",\"productFamily\":\"iPhone\",\"name\":\"iPhone 17\"},{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-Air\",\"productFamily\":\"iPhone\",\"name\":\"iPhone Air\"}]}"
+
+// ---- plist -------------------------------------------------------------------------------
+
+test "plist escapes XML text" {
+    assert bloodtools.plist.escape("a<b&c>\"d\"") == "a&lt;b&amp;c&gt;&quot;d&quot;"
+}
+
+test "plist carries the game's identity" {
+    let text = bloodtools.plist.render(bloodtools.plist.bloodlights())
+    assert text.contains("<key>CFBundleIdentifier</key><string>dev.local.bloodlights</string>")
+    assert text.contains("<key>CFBundleExecutable</key><string>BloodLights</string>")
+    assert text.contains("<key>CFBundleDisplayName</key><string>Blood Lights</string>")
+    assert text.contains("<key>MinimumOSVersion</key><string>17.4</string>")
+}
+
+test "plist names the scene delegate" {
+    let text = bloodtools.plist.render(bloodtools.plist.bloodlights())
+    assert text.contains("<key>UISceneDelegateClassName</key><string>BloodLightsHost</string>")
+    assert text.contains("<key>UISceneConfigurationName</key><string>Main</string>")
+}
+
+test "plist without portrait or launch screen leaves those keys out" {
+    let spec = bloodtools.plist.bloodlights()
+    spec.portrait_only = false
+    spec.launch_screen = false
+    let text = bloodtools.plist.render(spec)
+    assert !text.contains("UISupportedInterfaceOrientations")
+    assert !text.contains("UILaunchScreen")
+}
+
+// ---- plan --------------------------------------------------------------------------------
+
+test "staticlib argv for the simulator" {
+    let t = bloodtools.plan.simulator("/r")
+    let s = bloodtools.plan.blood_staticlib("/b/blood", "/r", t)
+    assert s.argv.len() == 11
+    assert s.argv[0] == "/b/blood"
+    assert s.argv[6] == "ios-sim-arm64"
+    assert s.argv[8] == "/r/build/sim/BloodApp.h"
+    assert s.argv[10] == "/r/build/sim/libbloodapp.a"
+    assert s.cwd == "/r"
+}
+
+test "link argv lists the upstream sources, frameworks and entry point" {
+    let t = bloodtools.plan.device("/r")
+    let s = bloodtools.plan.link_app("/r", t, "/r/vendor/blood/pkg/ui", "/r/build/device/BloodLights.app/BloodLights")
+    assert s.argv[0] == "xcrun"
+    assert s.argv.contains("-Wl,-e,_blood_app_main")
+    assert s.argv.contains("/r/vendor/blood/pkg/ui/ios/BloodViewController.m")
+    assert s.argv.contains("/r/vendor/blood/pkg/ui/mac/metal_mac.m")
+    assert s.argv.contains("IOSurface")
+    assert s.argv.contains("arm64-apple-ios17.4")
+    assert s.argv[s.argv.len() - 1] == "/r/build/device/BloodLights.app/BloodLights"
+}
+
+test "xcodebuild is addressed by UDID" {
+    let argv = bloodtools.plan.xcodebuild_test("/r/build/uitest", "AAAA-1")
+    assert argv.contains("id=AAAA-1")
+    assert !argv.contains("booted")
+}
+
+test "xctestrun points the tests at the screenshot directory" {
+    let text = bloodtools.plan.xctestrun("/r/build/uitest")
+    assert text.contains("<key>SHOT_DIR</key><string>/r/build/uitest</string>")
+    assert text.contains("dev.local.bloodlights.uitest.runner")
+}
+
+// ---- simctl ------------------------------------------------------------------------------
+
+test "finds an available device by name" {
+    assert bloodtools.simctl.find_udid(LISTING, "BloodLights Tools")? == .Some("AAAA-1")
+}
+
+test "an unavailable device is not found" {
+    assert bloodtools.simctl.find_udid(LISTING, "Other")? == .None
+}
+
+test "a missing device is not found" {
+    assert bloodtools.simctl.find_udid(LISTING, "No Such Phone")? == .None
+}
+
+test "malformed JSON is refused" {
+    let refused = try { bloodtools.simctl.find_udid("{\"devices\": ", "x")?; "accepted" } catch {
+        std.json.Bad { .. } => "refused",
+    }
+    assert refused == "refused"
+}
+
+test "the newest available iOS runtime wins" {
+    assert bloodtools.simctl.ios_runtime(LISTING)? == .Some("com.apple.CoreSimulator.SimRuntime.iOS-26-3")
+}
+
+test "version scores order by major then minor" {
+    assert bloodtools.simctl.version_score("26.3.1") > bloodtools.simctl.version_score("17.4")
+    assert bloodtools.simctl.version_score("17.4") > bloodtools.simctl.version_score("17.0")
+}
+
+test "iPhone types prefer the phones this project uses" {
+    let types = bloodtools.simctl.iphone_types(LISTING)?
+    assert types.len() == 3
+    assert types[0] == "com.apple.CoreSimulator.SimDeviceType.iPhone-17"
+    assert types[1] == "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
+    assert types[2] == "com.apple.CoreSimulator.SimDeviceType.iPhone-Air"
+}
+
+// ---- options -----------------------------------------------------------------------------
+
+test "sim options default to the POC name" {
+    let o = bloodtools.parse_options([], true)?
+    assert !o.fresh
+    assert !o.build_only
+    assert o.device == "BloodLights POC"
+}
+
+test "sim options take every flag" {
+    let o = bloodtools.parse_options(["--fresh", "--build-only", "--device", "BloodLights Tools"], true)?
+    assert o.fresh
+    assert o.build_only
+    assert o.device == "BloodLights Tools"
+}
+
+test "tap-test refuses sim-only flags" {
+    let refused = try { bloodtools.parse_options(["--fresh"], false)?; "accepted" } catch {
+        bloodtools.Failed { .. } => "refused",
+    }
+    assert refused == "refused"
+}

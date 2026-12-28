@@ -1,0 +1,67 @@
+/// Tests for the pure parts of the Android commands.
+namespace bloodtools.android_tests
+
+fn kit() -> bloodtools.android.Kit { bloodtools.android.Kit { sdk: "/sdk", java: "/jdk" } }
+
+test "every adb call names its device" {
+    let argv = bloodtools.android.adb(kit(), "emulator-5580", ["shell", "true"])
+    assert argv == ["/sdk/platform-tools/adb", "-s", "emulator-5580", "shell", "true"]
+}
+
+test "packaging builds arm64, stores the library and signs last" {
+    let steps = bloodtools.android.package_steps("/r", "/b/blood", kit(), "/r/build/android/apk")
+    assert steps.len() == 5
+    assert steps[0].argv.contains("android-arm64") && steps[0].argv.contains("ANDROID_NDK_HOME=/sdk/ndk/${bloodtools.android.NDK}")
+    assert steps[2].cwd == "/r/build/android/apk/stage"
+    assert steps[2].argv[steps[2].argv.len() - 1] == "lib/arm64-v8a/libbloodlights.so"
+    assert steps[4].argv[0] == "/jdk/bin/java" && steps[4].argv[steps[4].argv.len() - 1] == "/r/build/android/apk/BloodLights.apk"
+}
+
+test "the manifest has no code and names the library" {
+    let text = bloodtools.android.manifest()
+    assert text.contains("android:hasCode=\"false\"")
+    assert text.contains("android:name=\"android.app.lib_name\" android:value=\"bloodlights\"")
+    assert text.contains("android:enableOnBackInvokedCallback=\"false\"")
+}
+
+test "cells and New game are where the game draws them on a 1080x2400 phone" {
+    // 411.4 x 914.3 dp: the board is 371.4 dp wide and starts 322 dp down.
+    assert bloodtools.android.cell_at(1080, 2400, 420, 0) == (141, 935)
+    assert bloodtools.android.cell_at(1080, 2400, 420, 12) == (540, 1333)
+    assert bloodtools.android.new_game_at(1080, 2400, 420).0 == 540
+}
+
+test "a screenshot gives back the board it shows" {
+    let board = lights.Board.dark()
+    board.press(6)
+    let width: u64 = 400
+    let height: u64 = 800
+    let data = Vec.filled<u8>(16 + width * height * 4, 20)
+    data[0] = 144
+    data[1] = 1
+    data[2] = 0
+    data[3] = 0
+    data[4] = 32
+    data[5] = 3
+    data[6] = 0
+    data[7] = 0
+    for cell in 0..lights.CELLS {
+        let at = bloodtools.android.cell_at(width, height, 160, cell)
+        if board.lit(cell) { data[16 + (at.1 * width + at.0) * 4] = 255 }
+    }
+    let shot = bloodtools.android.read_shot(move data)?
+    assert bloodtools.android.board_in(shot, 160) == board
+}
+
+test "a truncated screenshot is refused" {
+    let refused = try { let _ = bloodtools.android.read_shot([1, 2, 3])?; "accepted" } catch {
+        bloodtools.Failed { .. } => "refused",
+    }
+    assert refused == "refused"
+}
+
+test "an overridden density wins" {
+    assert bloodtools.android.density_in("Physical density: 420\n") == .Some(420)
+    assert bloodtools.android.density_in("Physical density: 420\nOverride density: 320\n") == .Some(320)
+    assert bloodtools.android.density_in("nothing\n") == .None
+}

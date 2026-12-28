@@ -1,0 +1,5 @@
+/// `lights`: the Lights Out rules. Pure data and arithmetic: no UI, no host access.
+Package {
+    name: "lights"
+    caps: []
+}

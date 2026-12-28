@@ -1,0 +1,95 @@
+/// Drives a session the way `native_activity.c` does: opaque handles, wire events, snapshots.
+namespace bloodandroid.session_tests
+
+/// A Pixel-sized window in dp, and where the game draws its 5x5 board in it.
+const W: f32 = 411.0
+const H: f32 = 914.0
+const FIRST_X: f32 = 53.9
+const FIRST_Y: f32 = 356.4
+const PITCH: f32 = 75.8
+const NEW_GAME: (f32, f32) = (205.5, 737.5)
+
+/// The middle of a cell.
+priv fn at(cell: u64) -> (f32, f32) {
+    (FIRST_X + PITCH * (cell % lights.SIDE).to_f32(), FIRST_Y + PITCH * (cell / lights.SIDE).to_f32())
+}
+
+priv fn wire(points: f32) -> i32 { (points * 16.0).to_i32() }
+
+priv fn send(h: u64, kind: u32, a: i32, b: i32, t_ns: u64) -> u32 needs { ui.WindowHost } {
+    bloodandroid.event(h, ui.engine.HostEvent { kind, mods: 0, a, b, t_ns }, false)
+}
+
+priv fn game_in(bytes: [u8]) -> lights.Game {
+    lights.Game.decode(bytes) ?? lights.Game { board: lights.Board.dark(), moves: 99, seed: 0 }
+}
+
+test "taps on a corner, an edge, the centre and New game reach the model" {
+    provide { ui.WindowHost } {
+        let none: [u8; 0] = []
+        let h = bloodandroid.open(none)
+        assert h != 0
+        let first = send(h, ui.engine.EV_RESIZE, wire(W), wire(H), 1_000)
+        assert (first & ui.android.REQ_SNAPSHOT) != 0
+        let bytes = Vec.filled<u8>(lights.SNAPSHOT_BYTES, 0)
+        assert bloodandroid.snapshot(h, mut bytes) == lights.SNAPSHOT_BYTES
+        let want = game_in(bytes)
+        assert want.moves == 0 && !want.board.solved()
+        let t: u64 = 1_000_000_000
+        for cell in [0u64, 2, 12, 24] {
+            let p = at(cell)
+            want.board.press(cell)
+            want.moves += 1
+            let _ = send(h, ui.engine.EV_DOWN, wire(p.0), wire(p.1), t)
+            let up = send(h, ui.engine.EV_UP, wire(p.0), wire(p.1), t + 50_000_000)
+            assert (up & ui.android.REQ_SNAPSHOT) != 0 && (up & ui.android.REQ_WANTS_FRAME) != 0
+            assert bloodandroid.snapshot(h, mut bytes) == lights.SNAPSHOT_BYTES
+            assert game_in(bytes) == want
+            t += 1_000_000_000
+        }
+        let _ = send(h, ui.engine.EV_DOWN, wire(NEW_GAME.0), wire(NEW_GAME.1), t)
+        let _ = send(h, ui.engine.EV_UP, wire(NEW_GAME.0), wire(NEW_GAME.1), t + 50_000_000)
+        let _ = bloodandroid.snapshot(h, mut bytes)
+        assert game_in(bytes).moves == 0 && game_in(bytes).seed != want.seed
+        assert bloodandroid.close(h) && !bloodandroid.close(h)
+    }
+}
+
+test "a snapshot restores the same game in a new session" {
+    provide { ui.WindowHost } {
+        let saved = lights.Game.new(7)
+        let _ = saved.tap(12)
+        let h = bloodandroid.open(saved.encode())
+        let first = send(h, ui.engine.EV_RESIZE, wire(W), wire(H), 1_000)
+        assert (first & ui.android.REQ_SNAPSHOT) == 0
+        let bytes = Vec.filled<u8>(lights.SNAPSHOT_BYTES, 0)
+        let _ = bloodandroid.snapshot(h, mut bytes)
+        assert game_in(bytes) == saved
+        assert bloodandroid.close(h)
+    }
+}
+
+test "a snapshot asks for its size first and a dead handle does nothing" {
+    provide { ui.WindowHost } {
+        let none: [u8; 0] = []
+        let empty: Vec<u8> = []
+        let h = bloodandroid.open(none)
+        assert bloodandroid.snapshot(h, mut empty) == 0
+        let _ = send(h, ui.engine.EV_RESIZE, wire(W), wire(H), 1_000)
+        assert bloodandroid.snapshot(h, mut empty) == lights.SNAPSHOT_BYTES
+        assert bloodandroid.close(h)
+        assert bloodandroid.snapshot(h, mut empty) == 0
+        assert send(h, ui.engine.EV_TICK, 0, 0, 2_000) == 0
+    }
+}
+
+test "Back is not handled, so Android leaves the game" {
+    provide { ui.WindowHost } {
+        let none: [u8; 0] = []
+        let h = bloodandroid.open(none)
+        let _ = send(h, ui.engine.EV_RESIZE, wire(W), wire(H), 1_000)
+        let back = send(h, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0, 2_000)
+        assert (back & ui.android.REQ_HANDLED) == 0
+        assert bloodandroid.close(h)
+    }
+}

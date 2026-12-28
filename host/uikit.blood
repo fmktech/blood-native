@@ -1,0 +1,170 @@
+/// The UIKit, Foundation and Objective-C runtime bindings this app uses, and nothing more.
+///
+/// Ownership is manual: an object from `alloc` + `init_*` is owned and needs `release`; every other
+/// returned object is borrowed or autoreleased. A result that may be nil is an `Option`, because nil
+/// in a plain handle traps.
+namespace bloodhost.uikit
+
+/// An Objective-C object or class pointer. Copying it does not retain.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+/// A registered selector.
+@derive(Copy)
+@repr(transparent) pub struct Sel { priv raw: u64 }
+
+/// A runtime `Protocol *`.
+@derive(Copy)
+@repr(transparent) pub struct Proto { priv raw: u64 }
+
+/// `CGPoint`.
+@derive(Copy)
+@repr(C) pub struct Point { pub x: f64, pub y: f64 }
+
+/// `CGRect`, flattened: the same four doubles in the same order.
+@derive(Copy, Eq)
+@repr(C) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// `NSApplicationSupportDirectory`.
+pub const APPLICATION_SUPPORT_DIRECTORY: u64 = 14
+/// `NSUserDomainMask`.
+pub const USER_DOMAIN_MASK: u64 = 1
+/// `NSDataWritingAtomic`.
+pub const WRITE_ATOMIC: u64 = 1
+/// `NSUTF8StringEncoding`.
+pub const UTF8: u64 = 4
+/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
+pub const ASSOCIATION_RETAIN: u64 = 1
+
+pub extern service Kit {
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn find_class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
+    fn class_of(object: Obj) -> Obj = "object_getClass"
+    fn allocate_class(superclass: Obj, name: std.ffi.CStr, extra_bytes: u64) -> Option<Obj> = "objc_allocateClassPair"
+    fn register_class(class: Obj) = "objc_registerClassPair"
+    fn find_protocol(name: std.ffi.CStr) -> Option<Proto> = "objc_getProtocol"
+    fn add_protocol(class: Obj, proto: Proto) -> bool = "class_addProtocol"
+    fn add_getter(class: Obj, name: Sel, imp: std.ffi.CFn<fn(Obj, Sel) -> Obj>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_method0(class: Obj, name: Sel, imp: std.ffi.CFn<fn(Obj, Sel) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_method1(class: Obj, name: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_method2(class: Obj, name: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj, Option<Obj>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_method3(class: Obj, name: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj, Option<Obj>, Option<Obj>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn associate(owner: Obj, key: Sel, value: Obj, policy: u64) = "objc_setAssociatedObject"
+    fn associated(owner: Obj, key: Sel) -> Option<Obj> = "objc_getAssociatedObject"
+    fn retain(object: Obj) -> Obj = "objc_retain"
+    fn release(object: Obj) = "objc_release"
+
+    @objc_class("CADisplayLink") fn display_link_class() -> Obj
+    @objc_class("CAMetalLayer") fn metal_layer_class() -> Obj
+    @objc_class("NSData") fn data_class() -> Obj
+    @objc_class("NSFileManager") fn file_manager_class() -> Obj
+    @objc_class("NSMutableArray") fn array_class() -> Obj
+    @objc_class("NSRunLoop") fn run_loop_class() -> Obj
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("UIAccessibilityElement") fn accessibility_element_class() -> Obj
+    @objc_class("UIColor") fn color_class() -> Obj
+    @objc_class("UIResponder") fn responder_class() -> Obj
+    @objc_class("UIView") fn view_class() -> Obj
+    @objc_class("UIViewController") fn view_controller_class() -> Obj
+    @objc_class("UIWindow") fn window_class() -> Obj
+
+    @objc("alloc") fn alloc(class: Obj) -> Obj
+    @objc("init") fn init(object: Obj) -> Obj
+
+    @objc("initWithUTF8String:") fn init_string(string: Obj, text: std.ffi.CStr) -> Obj
+    @objc("initWithBytes:length:encoding:") fn init_string_bytes(string: Obj, bytes: [u8], encoding: u64) -> Option<Obj>
+    @objc("addObject:") fn array_add(array: Obj, object: Obj)
+    @objc("count") fn array_count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn array_at(array: Obj, index: u64) -> Obj
+    @objc("anyObject") fn any_object(set: Obj) -> Option<Obj>
+
+    @objc("defaultManager") fn default_file_manager(class: Obj) -> Obj
+    @objc("URLForDirectory:inDomain:appropriateForURL:create:error:")
+    fn directory_url(manager: Obj, directory: u64, domain: u64, near: Option<Obj>, create: bool, error: Option<std.ffi.Ptr<u8>>) -> Option<Obj>
+    @objc("URLByAppendingPathComponent:") fn append_path(url: Obj, name: Obj) -> Option<Obj>
+    @objc("dataWithContentsOfURL:") fn read_data(class: Obj, url: Obj) -> Option<Obj>
+    @objc("dataWithBytes:length:") fn copy_data(class: Obj, bytes: [u8]) -> Obj
+    @objc("length") fn data_length(data: Obj) -> u64
+    @objc("getBytes:length:") fn data_bytes(data: Obj, mut out: [u8])
+    @objc("writeToURL:options:error:") fn write_data(data: Obj, url: Obj, options: u64, error: Option<std.ffi.Ptr<u8>>) -> bool
+
+    @objc("initWithWindowScene:") fn init_window(window: Obj, scene: Obj) -> Obj
+    @objc("setRootViewController:") fn set_root_controller(window: Obj, controller: Obj)
+    @objc("makeKeyAndVisible") fn make_key_and_visible(window: Obj)
+
+    @objc("view") fn controller_view(controller: Obj) -> Obj
+    @objc("addSubview:") fn add_subview(view: Obj, child: Obj)
+    @objc("window") fn view_window(view: Obj) -> Option<Obj>
+    @objc("layer") fn view_layer(view: Obj) -> Obj
+    @objc("bounds") fn view_bounds(view: Obj) -> Rect
+    @objc("tag") fn view_tag(view: Obj) -> u64
+    @objc("setTag:") fn set_view_tag(view: Obj, tag: u64)
+    @objc("setNeedsLayout") fn set_needs_layout(view: Obj)
+    @objc("traitCollection") fn view_traits(view: Obj) -> Obj
+    @objc("displayScale") fn display_scale(traits: Obj) -> f64
+    @objc("setBackgroundColor:") fn set_background(view: Obj, color: Obj)
+    @objc("colorWithRed:green:blue:alpha:") fn color(class: Obj, red: f64, green: f64, blue: f64, alpha: f64) -> Obj
+    @objc_super("layoutSubviews") fn super_layout_subviews(view: Obj, class: Obj)
+    @objc_super("didMoveToWindow") fn super_did_move_to_window(view: Obj, class: Obj)
+    @objc_super("dealloc") fn super_dealloc(view: Obj, class: Obj)
+
+    @objc("setTranslatesAutoresizingMaskIntoConstraints:") fn set_autoresizing_constraints(view: Obj, on: bool)
+    @objc("safeAreaLayoutGuide") fn safe_area(view: Obj) -> Obj
+    @objc("topAnchor") fn top_anchor(item: Obj) -> Obj
+    @objc("bottomAnchor") fn bottom_anchor(item: Obj) -> Obj
+    @objc("leadingAnchor") fn leading_anchor(item: Obj) -> Obj
+    @objc("trailingAnchor") fn trailing_anchor(item: Obj) -> Obj
+    @objc("constraintEqualToAnchor:") fn constraint(anchor: Obj, other: Obj) -> Obj
+    @objc("setActive:") fn set_constraint_active(constraint: Obj, on: bool)
+
+    @objc("locationInView:") fn touch_location(touch: Obj, view: Obj) -> Point
+
+    @objc("displayLinkWithTarget:selector:") fn display_link(class: Obj, target: Obj, action: Sel) -> Obj
+    @objc("setPaused:") fn set_link_paused(link: Obj, paused: bool)
+    @objc("invalidate") fn invalidate_link(link: Obj)
+    @objc("mainRunLoop") fn main_run_loop(class: Obj) -> Obj
+    @objc("addToRunLoop:forMode:") fn schedule_link(link: Obj, run_loop: Obj, mode: Obj)
+    @c_symbol("NSRunLoopCommonModes") fn common_modes() -> std.ffi.Ptr<Obj>
+
+    @objc("accessibilityElements") fn accessibility_elements(view: Obj) -> Option<Obj>
+    @objc("setAccessibilityElements:") fn set_accessibility_elements(view: Obj, elements: Obj)
+    @objc("initWithAccessibilityContainer:") fn init_accessibility_element(element: Obj, container: Obj) -> Obj
+    @objc("setAccessibilityLabel:") fn set_accessibility_label(element: Obj, label: Option<Obj>)
+    @objc("setAccessibilityValue:") fn set_accessibility_value(element: Obj, value: Option<Obj>)
+    @objc("setAccessibilityTraits:") fn set_accessibility_traits(element: Obj, traits: u64)
+    @objc("accessibilityFrameInContainerSpace") fn accessibility_frame(element: Obj) -> Rect
+    @objc("setAccessibilityFrameInContainerSpace:") fn set_accessibility_frame(element: Obj, move frame: Rect)
+    @c_symbol("UIAccessibilityTraitButton") fn trait_button() -> std.ffi.Ptr<u64>
+    @c_symbol("UIAccessibilityTraitStaticText") fn trait_static_text() -> std.ffi.Ptr<u64>
+    @c_symbol("UIAccessibilityTraitNotEnabled") fn trait_not_enabled() -> std.ffi.Ptr<u64>
+    @c_symbol("UIAccessibilityLayoutChangedNotification") fn layout_changed() -> std.ffi.Ptr<u32>
+    fn post_accessibility(notification: u32, argument: Option<Obj>) = "UIAccessibilityPostNotification"
+    fn reduce_motion() -> bool = "UIAccessibilityIsReduceMotionEnabled"
+
+    fn media_time() -> f64 = "CACurrentMediaTime"
+    fn ns_log(format: Obj) = "NSLog"
+    fn application_main(argc: i32, argv: u64, principal_class: Option<Obj>, delegate_class: Obj) -> i32 = "UIApplicationMain"
+}
+
+/// An owned `NSString`.
+pub fn new_string(text: std.ffi.CStr) -> Obj needs { Kit } {
+    Kit.init_string(Kit.alloc(Kit.string_class()), text)
+}
+
+/// An owned `NSString`, or `.None` when `text` is empty or not UTF-8.
+pub fn new_text(text: [u8]) -> Option<Obj> needs { Kit } {
+    if text.len == 0 { return .None }
+    Kit.init_string_bytes(Kit.alloc(Kit.string_class()), text, UTF8)
+}
+
+/// The value of a C constant that UIKit or Foundation exports. Those are initialised before any app
+/// code runs and never change, and each binding above names the constant's own type;
+/// that is what makes the unsafe read sound.
+pub fn constant<T: std.Copy>(address: std.ffi.Ptr<T>) -> T needs { std.Unsafe } { address.read() }
+
+/// Writes one line to the system log. `NSLog` takes a format, so percent signs are doubled.
+pub fn log(message: str) needs { Kit } {
+    let .Some(text) = new_text(std.bytes.of_str(message.replace("%", "%%"))) else { return }
+    Kit.ns_log(text)
+    Kit.release(text)
+}

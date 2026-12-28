@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Runs the build tool (tools/, package bloodtools) with the pinned Blood compiler.
+# Usage: ./run sim | device | tap-test | help   (see ./run help)
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+exec "$HOME/.blood/bin/blood" run bloodtools.main -- "$@"

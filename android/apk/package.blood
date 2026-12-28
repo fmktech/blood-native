@@ -1,0 +1,26 @@
+/// `bloodapk`: the shared library Android loads, which is `bloodandroid` plus upstream's C host.
+/// `native/` is copied from vendor/blood by `./run android`: a manifest cannot name files outside
+/// its own package.
+Package {
+    name: "bloodapk"
+    caps: []
+    deps: [
+        Dep { name: "bloodandroid", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_android_open", "blood_android_close", "blood_android_event", "blood_android_snapshot"]
+        common: Link {
+            c_sources: [
+                "native/android/host/native_activity.c",
+                "native/android/host/vulkan_android.c",
+                "native/android/host/vulkan_text_android.c",
+                "native/android/host/text_android.c",
+                "native/android/host/text_atlas_android.c",
+                "native/android/host/bootstrap_android.c",
+            ]
+            c_flags: ["-std=c23"]
+            libs: ["android", "log", "m", "dl"]
+        }
+    }
+}

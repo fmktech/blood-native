@@ -1,0 +1,7 @@
+/// `bloodtools`: the build, simulator and test driver for Blood Lights. Replaces scripts/*.sh.
+Package {
+    name: "bloodtools"
+    entry: "bloodtools.main"
+    deps: [Dep { name: "lights" }]
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

@@ -1,0 +1,241 @@
+/// Blood Lights: the game's state, drawing and updates. The rules live in `lights`; the host
+/// bridge lives in `bloodlights.ios`.
+namespace bloodlights
+
+/// Fills the whole root as an opaque quad; the iOS host repeats this colour behind the safe area.
+const BACKGROUND: u32 = 0x12060A
+const INK: u32 = 0xFFF1F2
+const MUTED: u32 = 0xB98F96
+const WIN_INK: u32 = 0xFFC247
+const LIT_FILL: u32 = 0xFF2D3F
+const LIT_BORDER: u32 = 0xFF7A85
+const DARK_FILL: u32 = 0x2E141B
+const DARK_BORDER: u32 = 0x452029
+const BUTTON_FILL: u32 = 0x3A1820
+const BUTTON_PRESSED: u32 = 0x52232E
+const BUTTON_BORDER: u32 = 0x6B303C
+const WIN_BUTTON_FILL: u32 = 0xD9162B
+const WIN_BUTTON_PRESSED: u32 = 0xB01022
+
+const PAD: f32 = 20.0
+const TITLE_PT: f32 = 34.0
+const TITLE_H: f32 = 44.0
+const RULE_PT: f32 = 17.0
+const RULE_H: f32 = 24.0
+const CAPTION_PT: f32 = 14.0
+const CAPTION_H: f32 = 18.0
+const COUNT_PT: f32 = 36.0
+const COUNT_H: f32 = 42.0
+const BUTTON_PT: f32 = 18.0
+const BUTTON_H: f32 = 52.0
+const TIGHT_GAP: f32 = 4.0
+const SECTION_GAP: f32 = 18.0
+
+const CELL_GAP: f32 = 8.0
+const MIN_CELL: f32 = 44.0
+const MAX_BOARD: f32 = 520.0
+/// Corner radius of a cell, as a fraction of its side.
+const CELL_RADIUS: f32 = 0.2
+const CELL_BORDER: f32 = 1.5
+/// A dark cell is drawn this much smaller than a lit one.
+const DARK_SCALE: f32 = 0.94
+/// How far a pressed cell's colour moves towards white.
+const PRESS_MIX: f32 = 0.18
+
+/// Everything above and below the board, so what remains of the viewport's height is the board's.
+const CHROME_H: f32 = 2.0 * PAD + TITLE_H + RULE_H + CAPTION_H + COUNT_H + BUTTON_H + 2.0 * TIGHT_GAP + 3.0 * SECTION_GAP
+
+/// What the player can do: press a cell (`row * lights.SIDE + col`) or ask for another board.
+@derive(Copy, Eq)
+pub enum Msg {
+    Tap(u64)
+    NewGame
+}
+
+/// The whole app state. `game` is meaningful only once `ready` is true.
+@derive(Copy)
+pub struct Model {
+    pub game: lights.Game
+    pub ready: bool
+    pub entropy: u64
+    pub dirty: bool
+}
+
+/// The model saved in `snapshot`. Empty or undecodable bytes give a model that is not `ready`:
+/// the first `observe` starts its game.
+pub fn Model.restore(snapshot: [u8]) -> Model {
+    match lights.Game.decode(snapshot) {
+        .Some(game) => Model { game, ready: true, entropy: game.seed, dirty: false }
+        .None => Model {
+            game: lights.Game { board: lights.Board.dark(), moves: 0, seed: 0 }
+            ready: false
+            entropy: 0
+            dirty: false
+        }
+    }
+}
+
+/// Mixes the host's clock into the entropy new boards are seeded from, and starts the first game
+/// when there is none.
+pub fn Model.observe(mut m: Model, now_ns: u64) {
+    m.entropy = mix(m.entropy ^ now_ns)
+    if !m.ready {
+        m.game = lights.Game.new(m.entropy)
+        m.ready = true
+        m.dirty = true
+    }
+}
+
+/// Whether the game changed since the last call, so the host knows when to save.
+pub fn Model.take_dirty(mut m: Model) -> bool {
+    let was = m.dirty
+    m.dirty = false
+    was
+}
+
+/// One SplitMix64 step: a cheap wrapping hash that spreads nearby inputs apart.
+priv fn mix(x: u64) -> u64 {
+    let a = x.wrapping_add(0x9E3779B97F4A7C15)
+    let b = (a ^ (a >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    let c = (b ^ (b >> 27)).wrapping_mul(0x94D049BB133111EB)
+    c ^ (c >> 31)
+}
+
+/// Starts a game whose board differs from the one on screen.
+priv fn start_new_game(mut m: Model) {
+    let shown = m.game.board
+    loop {
+        m.entropy = mix(m.entropy)
+        m.game = lights.Game.new(m.entropy)
+        if m.game.board != shown { break () }
+    }
+    m.ready = true
+    m.dirty = true
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) {
+        let board = board_side(v.width(), v.height())
+        let root = v.style(ui.Style { bg: .Some(rgb(BACKGROUND)), pad: ui.Insets.all(PAD) })
+        v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root }) { mut v =>
+            if s.ready {
+                v.col("game", ui.Box { w: .Fixed(board), gap: SECTION_GAP }) { mut v =>
+                    draw_heading(mut v, s.game)
+                    draw_moves(mut v, s.game.moves)
+                    draw_board(mut v, s.game.board, board)
+                    draw_new_game(mut v, s.game.won())
+                }
+            }
+        }
+    }
+
+    fn on(mut s: Model, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Tap(cell) => {
+                if s.ready && s.game.tap(cell) { s.dirty = true }
+            }
+            .NewGame => start_new_game(mut s)
+        }
+    }
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The board's side in points: as large as the viewport allows, within `MAX_BOARD`, and never so
+/// small that a cell drops under `MIN_CELL`.
+priv fn board_side(w: f32, h: f32) -> f32 {
+    let room = std.num.min<f32>(w - 2.0 * PAD, h - CHROME_H)
+    let gaps = CELL_GAP * (lights.SIDE - 1).to_f32()
+    std.num.clamp<f32>(room, MIN_CELL * lights.SIDE.to_f32() + gaps, MAX_BOARD)
+}
+
+priv fn centred(size_pt: f32, face: u8, color: u32) -> ui.Style {
+    ui.Style { font: ui.Font.aligned(size_pt, face, .Center), color: .Some(rgb(color)) }
+}
+
+priv fn draw_heading(mut v: ui.View<Msg>, game: lights.Game) {
+    let won = game.won()
+    let title = v.style(centred(TITLE_PT, ui.FACE_BOLD, INK))
+    let rule = v.style(if won { centred(RULE_PT, ui.FACE_SEMIBOLD, WIN_INK) } else { centred(RULE_PT, ui.FACE_REGULAR, MUTED) })
+    v.col("heading", ui.Box { gap: TIGHT_GAP }) { mut v =>
+        v.text_box("title", "Blood Lights", .Fill, .Fixed(TITLE_H), title)
+        v.describe_heading()
+        v.text_box("rule", rule_line(won, game.moves), .Fill, .Fixed(RULE_H), rule)
+        v.describe_live_polite()
+    }
+}
+
+priv fn rule_line(won: bool, moves: u32) -> str {
+    if !won { return "Turn every light off" }
+    if moves == 1 { "Lights out! Solved in 1 move" } else { "Lights out! Solved in $moves moves" }
+}
+
+/// A screen reader meets one element: "Moves", whose value is the count.
+priv fn draw_moves(mut v: ui.View<Msg>, moves: u32) {
+    let caption = v.style(centred(CAPTION_PT, ui.FACE_MEDIUM, MUTED))
+    let number = v.style(centred(COUNT_PT, ui.FACE_BOLD, INK))
+    let count = "$moves"
+    v.col("moves", ui.Box { gap: TIGHT_GAP }) { mut v =>
+        v.text_box("caption", "Moves", .Fill, .Fixed(CAPTION_H), caption)
+        v.describe(0, count)
+        v.text_box("count", count, .Fill, .Fixed(COUNT_H), number)
+        v.decorative()
+    }
+}
+
+priv fn draw_board(mut v: ui.View<Msg>, board: lights.Board, side: f32) {
+    let n = lights.SIDE.to_f32()
+    let cell = (side - CELL_GAP * (n - 1.0)) / n
+    // The button on top of a cell carries its name for screen readers, in ink nobody sees.
+    let target = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) })
+    v.col("board", ui.Box { h: .Fixed(side), gap: CELL_GAP }) { mut v =>
+        for row in 0..lights.SIDE {
+            v.row_ix(row, ui.Box { h: .Fixed(cell), gap: CELL_GAP }) { mut v =>
+                for col in 0..lights.SIDE {
+                    let ix = row * lights.SIDE + col
+                    v.stack_ix(col, ui.Box.fixed(cell, cell)) { mut v =>
+                        draw_cell(mut v, board.lit(ix), cell)
+                        v.button_box("tap", "Row ${row + 1}, column ${col + 1}", .Fill, .Fill, target, .Tap(ix))
+                        v.describe(0, if board.lit(ix) { "on" } else { "off" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Paints one cell. A single spring moves colour, border and scale, so none of them may also use
+/// `Style.animate`.
+priv fn draw_cell(mut v: ui.View<Msg>, lit: bool, side: f32) {
+    let glow = ui.clamp01(v.spring("glow", if lit { 1.0 } else { 0.0 }, motion.SETTLE))
+    let fill = ui.Color.mix_srgb(rgb(DARK_FILL), rgb(LIT_FILL), glow)
+    let paint = v.style(ui.Style {
+        bg: .Some(fill)
+        pressed_bg: .Some(ui.Color.mix_srgb(fill, rgb(INK), PRESS_MIX))
+        border_w: CELL_BORDER
+        border: .Some(ui.Color.mix_srgb(rgb(DARK_BORDER), rgb(LIT_BORDER), glow))
+        radius: side * CELL_RADIUS
+        corners: .Squircle
+        scale: DARK_SCALE + (1.0 - DARK_SCALE) * glow
+        inherit_hover: true
+    })
+    v.rect("paint", ui.Box { h: .Fill, style: paint })
+    v.decorative()
+}
+
+priv fn draw_new_game(mut v: ui.View<Msg>, won: bool) {
+    // Without `.Cap`, hosts lay out text in a box this much taller than its font as a paragraph,
+    // from the top.
+    let base = ui.Style {
+        radius: 0.5 * BUTTON_H
+        border_w: 1.0
+        text_trim: .Cap
+        ..centred(BUTTON_PT, ui.FACE_SEMIBOLD, INK)
+    }
+    let style = v.style(if won {
+        ui.Style { bg: .Some(rgb(WIN_BUTTON_FILL)), pressed_bg: .Some(rgb(WIN_BUTTON_PRESSED)), border: .Some(rgb(LIT_BORDER)), ..base }
+    } else {
+        ui.Style { bg: .Some(rgb(BUTTON_FILL)), pressed_bg: .Some(rgb(BUTTON_PRESSED)), border: .Some(rgb(BUTTON_BORDER)), ..base }
+    })
+    v.button_box("new", "New game", .Fill, .Fixed(BUTTON_H), style, .NewGame)
+}

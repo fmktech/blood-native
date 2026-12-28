@@ -1,0 +1,423 @@
+/// `bloodtools`: builds, installs, runs and taps Blood Lights. Replaces scripts/*.sh.
+/// Decisions are pure (plan, plist, simctl); this file runs the children and writes files.
+namespace bloodtools
+
+/// The stop with the message to show. Every expected failure ends the tool this way.
+pub struct Failed {
+    message: str,
+}
+
+/// Options of the commands: `sim` takes all three, `tap-test` only `device`.
+pub struct Options {
+    fresh: bool,
+    build_only: bool,
+    device: str,
+}
+
+pub const DEFAULT_DEVICE: str = "BloodLights POC"
+
+/// The help text.
+pub fn usage() -> str {
+    let t = "usage: ./run COMMAND [options]\n\n"
+    t.push("commands:\n")
+    t.push("  sim [--fresh] [--build-only] [--device NAME]\n")
+    t.push("        build the game for the simulator, install and launch it\n")
+    t.push("        --fresh        uninstall first, so the game starts without saved state\n")
+    t.push("        --build-only   stop after build/sim/BloodLights.app\n")
+    t.push("  device\n")
+    t.push("        compile and link for a real iPhone (unsigned); imports go to build/device/imports.txt\n")
+    t.push("  tap-test [--device NAME]\n")
+    t.push("        tap the installed game with XCUITest and check the board\n")
+    t.push("  help\n")
+    t.push("        show this text\n\n")
+    t.push("The simulator NAME defaults to \"BloodLights POC\" and is created when missing.\n\n")
+    t.push(android.usage())
+    t
+}
+
+/// Reads the options of a command. `is_sim` says the sim flags are allowed (--fresh and
+/// --build-only); --device is allowed for every command that takes options.
+pub fn parse_options(args: Vec<str>, is_sim: bool) -> Options fails { Failed } {
+    let opts = Options { fresh: false, build_only: false, device: DEFAULT_DEVICE.clone() }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--device" {
+            if i + 1 >= args.len() {
+                fail Failed { message: "--device needs a simulator name" }
+            }
+            i += 1
+            opts.device = args[i].clone()
+        } else if is_sim && a == "--fresh" {
+            opts.fresh = true
+        } else if is_sim && a == "--build-only" {
+            opts.build_only = true
+        } else {
+            fail Failed { message: "unknown option $a\n\n${usage()}" }
+        }
+        i += 1
+    }
+    opts
+}
+
+/// Exit status 0?
+fn succeeded(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+/// A printable exit status.
+fn describe(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit status $code",
+        .Signal { number } => "killed by signal $number",
+        .Unknown => "ended in an unknown state",
+    }
+}
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+/// The raw form of argv that the spawn functions take: every word as bytes.
+fn raw_command(move cwd: str, argv: Vec<str>) -> std.sys.RawCommand {
+    let words: Vec<std.bytes.Bytes> = Vec.new()
+    for a in argv {
+        let b = std.bytes.Bytes.new()
+        b.push_str(a)
+        words.push(b)
+    }
+    std.sys.RawCommand { argv: words, cwd: cwd, env: .None, raw_win_args: .None }
+}
+
+/// Runs argv in `cwd`. Output goes to this tool's output, or to the file `log` when it is not empty.
+/// Returns the exit status: the caller decides whether that is a failure.
+fn run_logged(cwd: str, argv: Vec<str>, log: str) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = if log == "" {
+        std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: false }
+    } else {
+        std.sys.SpawnOptions { stdin: .Inherit, stdout: .File { path: log.clone(), append: false }, stderr: .MergeStdout, own_group: false, reset_sigpipe: false, detached: false }
+    }
+    std.sys.run_raw_inherit(raw_command(cwd.clone(), argv), opts)?
+}
+
+/// Runs a step (see run_logged) and fails with the step's label and command when it does not exit 0.
+fn run_step(label: str, cwd: str, argv: Vec<str>, log: str) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let shown = std.text.join(argv, " ")
+    let status = run_logged(cwd, argv, log)?
+    if !succeeded(status) {
+        fail Failed { message: "$label failed ($shown): ${describe(status)}" }
+    }
+}
+
+/// Runs argv and returns what it wrote to standard output, failing `Failed` when it exits non-zero.
+fn output_of(what: str, argv: Vec<str>) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let out = capture(argv)?
+    if !succeeded(out.status) {
+        fail Failed { message: "$what failed: ${describe(out.status)}\n${out.stderr}" }
+    }
+    out.stdout
+}
+
+/// Runs argv with stdout and stderr captured. The exit status is in the result.
+fn capture(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let program = argv[0].clone()
+    let args: Vec<str> = Vec.new()
+    let i: u64 = 1
+    while i < argv.len() {
+        args.push(argv[i].clone())
+        i += 1
+    }
+    std.sys.Process.run_status(std.sys.Command {
+        program: program, args: args, cwd: "", env: .None,
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0, raw_win_args: .None,
+    })?
+}
+
+/// The `blood` compiler path under HOME. Its version is checked by `require_blood`.
+fn blood_path() -> str needs { std.sys.Env } fails { Failed } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => "${home}/.blood/bin/blood",
+        .None => fail Failed { message: "HOME is not set, so the Blood compiler cannot be found" },
+    }
+}
+
+/// Stops unless the installed compiler is the version this project pins.
+fn require_blood(blood: str) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let have = output_of("$blood --version", [blood.clone(), "--version"])?
+    if !have.starts_with("blood ${plan.BLOOD_VERSION}") {
+        fail Failed { message: "this project needs blood ${plan.BLOOD_VERSION}, found: ${have.trim()}" }
+    }
+}
+
+/// The repository root: the shell's working directory, which ./run has set to it.
+fn root() -> str needs { std.sys.Env } fails { Failed } {
+    match std.sys.Env.var("PWD") {
+        .Some(dir) => dir,
+        .None => fail Failed { message: "PWD is not set; start the tool with ./run" },
+    }
+}
+
+/// Stops unless the SDK can be found through xcrun: that means full Xcode is selected.
+fn require_sdk(sdk: str) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let found = capture(plan.xcrun(["--sdk", sdk.clone(), "--show-sdk-path"]))?
+    if !succeeded(found.status) {
+        fail Failed { message: "the $sdk SDK is missing. Install full Xcode and select it with xcode-select (the Command Line Tools alone are not enough)" }
+    }
+}
+
+/// `xcrun simctl list -j`, as text.
+fn listing() -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    output_of("xcrun simctl list -j", plan.xcrun(["simctl", "list", "-j"]))?
+}
+
+/// The sources of the upstream UI host. Stops unless they are there; clones them when vendor/blood is missing.
+fn require_vendor(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let ui = "${root}/vendor/blood/pkg/ui"
+    let marker = "${ui}/ios/BloodViewController.m"
+    if std.sys.Fs.exists(marker)? {
+        return ui
+    }
+    if std.sys.Fs.exists("${root}/vendor/blood")? {
+        fail Failed { message: "vendor/blood is incomplete (no ${marker}). Delete it and run again" }
+    }
+    say("==> Cloning Blood v${plan.BLOOD_VERSION} sources\n")?
+    run_step("cloning Blood", root, ["git", "clone", "--quiet", "--depth", "1", "--branch", "v${plan.BLOOD_VERSION}",
+        "https://github.com/anomalyco/blood", "${root}/vendor/blood"], "")?
+    if !std.sys.Fs.exists(marker)? {
+        fail Failed { message: "vendor/blood is incomplete after cloning" }
+    }
+    ui
+}
+
+/// Builds the static library and the .app for `t`. Returns the .app directory.
+fn build_app(root: str, blood: str, t: plan.Target, ui: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    say("==> Building the Blood static library for ${t.blood}\n")?
+    let lib = plan.blood_staticlib(blood, root, t)
+    run_step(lib.label, lib.cwd, lib.argv, "")?
+    let app = "${t.out}/${plan.APP_NAME}.app"
+    run_step("removing the old app", root, ["rm", "-rf", app.clone()], "")?
+    std.sys.Fs.make_dir_all(app)?
+    say("==> Compiling the host and linking\n")?
+    let link = plan.link_app(root, t, ui, "${app}/${plan.APP_NAME}")
+    run_step(link.label, link.cwd, link.argv, "")?
+    std.sys.write_text("${app}/Info.plist", plist.render(plist.bloodlights()))?
+    app
+}
+
+/// Creates the simulator `name` with the first iPhone type that the runtime accepts. Returns its UDID.
+fn create_device(name: str, runtime: str, ls: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, std.json.Bad } {
+    say("==> Creating simulator \"$name\"\n")?
+    for ty in simctl.iphone_types(ls)? {
+        let made = capture(plan.xcrun(["simctl", "create", name.clone(), ty.clone(), runtime.clone()]))?
+        if succeeded(made.status) {
+            return made.stdout.trim()
+        }
+    }
+    fail Failed { message: "no iPhone type works with $runtime" }
+}
+
+/// `sim`: build, boot the simulator, install and launch the game.
+pub fn cmd_sim(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, std.json.Bad } {
+    let opts = parse_options(args, true)?
+    let root = root()?
+    let blood = blood_path()?
+    require_blood(blood)?
+    require_sdk("iphonesimulator")?
+    let ls = listing()?
+    let runtime = match simctl.ios_runtime(ls)? {
+        .Some(r) => r,
+        .None => fail Failed { message: "no iOS simulator runtime is installed. Add one in Xcode > Settings > Components (several GB). This tool does not download it" },
+    }
+    let ui = require_vendor(root)?
+    let t = plan.simulator(root)
+    let app = build_app(root, blood, t, ui)?
+    if opts.build_only {
+        say("==> Built ${app}\n")?
+        return
+    }
+    // Always address the simulator by UDID: `booted` could be somebody else's.
+    let udid = match simctl.find_udid(ls, opts.device)? {
+        .Some(u) => u,
+        .None => create_device(opts.device, runtime, ls)?,
+    }
+    say("==> Booting $udid\n")?
+    output_of("simctl bootstatus", plan.xcrun(["simctl", "bootstatus", udid.clone(), "-b"]))?
+    if opts.fresh {
+        // Nothing to remove on a first run, so the result is not checked.
+        let _ = capture(plan.xcrun(["simctl", "uninstall", udid.clone(), plan.BUNDLE_ID]))?
+    }
+    run_step("installing", root, plan.xcrun(["simctl", "install", udid.clone(), app]), "")?
+    let launched = output_of("launching", plan.xcrun(["simctl", "launch", "--terminate-running-process", udid.clone(), plan.BUNDLE_ID]))?
+    say("UDID: $udid\n")?
+    let parts = launched.trim().split(": ")
+    let pid = parts[parts.len() - 1].clone()
+    say("PID:  $pid\n")?
+}
+
+/// Sorted, unique, non-empty lines of `text`.
+pub fn unique_sorted(text: str) -> Vec<str> {
+    let lines = text.lines()
+    lines.sort()
+    let out: Vec<str> = Vec.new()
+    for l in lines {
+        let t = l.trim()
+        if t != "" && (out.len() == 0 || out[out.len() - 1] != t) {
+            out.push("$t")
+        }
+    }
+    out
+}
+
+/// `device`: compile and link for a real iPhone, unsigned, and list the imports.
+pub fn cmd_device(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    if args.len() > 0 {
+        fail Failed { message: "device takes no options" }
+    }
+    let root = root()?
+    let blood = blood_path()?
+    require_blood(blood)?
+    require_sdk("iphoneos")?
+    let ui = require_vendor(root)?
+    let t = plan.device(root)
+    let out = t.out.clone()
+    let app = build_app(root, blood, t, ui)?
+    let nm = output_of("nm", plan.xcrun(["nm", "-u", "${app}/${plan.APP_NAME}"]))?
+    let names = unique_sorted(nm)
+    let listing_text = std.text.join(names, "\n")
+    std.sys.write_text("${out}/imports.txt", "${listing_text}\n")?
+    say("==> Linked ${app} (unsigned)\n")?
+    say("==> ${names.len()} imports listed in ${out}/imports.txt\n")?
+}
+
+/// Sets one key of an Info.plist-style file with plutil.
+fn set_plist(root: str, file: str, move pair: (str, str)) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    run_step("plutil", root, ["plutil", "-replace", pair.0.clone(), "-string", pair.1.clone(), file.clone()], "")?
+}
+
+/// `tap-test`: the XCUITest bundle, run in a copy of Xcode's own runner against the installed game.
+pub fn cmd_tap(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let opts = parse_options(args, false)?
+    let root = root()?
+    require_sdk("iphonesimulator")?
+    let ls = listing()?
+    let udid = match simctl.find_udid(ls, opts.device)? {
+        .Some(u) => u,
+        .None => fail Failed { message: "no \"${opts.device}\" simulator. Run ./run sim first" },
+    }
+    output_of("simctl bootstatus", plan.xcrun(["simctl", "bootstatus", udid.clone(), "-b"]))?
+    let container = capture(plan.xcrun(["simctl", "get_app_container", udid.clone(), plan.BUNDLE_ID]))?
+    if !succeeded(container.status) {
+        fail Failed { message: "${plan.BUNDLE_ID} is not installed on $udid. Run ./run sim first" }
+    }
+    let out = "${root}/build/uitest"
+    run_step("removing old results", root, ["rm", "-rf", out.clone()], "")?
+    std.sys.Fs.make_dir_all(out)?
+    let xcode = output_of("xcode-select", ["xcode-select", "-p"])?.trim()
+    let dev = "${xcode}/Platforms/iPhoneSimulator.platform/Developer"
+    let runner = "${out}/TapTests-Runner.app"
+    let bundle = "${runner}/PlugIns/TapTests.xctest"
+    run_step("copying the runner", root, ["cp", "-R", "${dev}/Library/Xcode/Agents/XCTRunner.app", runner.clone()], "")?
+    std.sys.Fs.make_dir_all(bundle)?
+    let runner_info = "${runner}/Info.plist"
+    set_plist(root, runner_info, ("CFBundleIdentifier", "${plan.BUNDLE_ID}.uitest.runner"))?
+    set_plist(root, runner_info, ("CFBundleExecutable", "TapTests-Runner"))?
+    set_plist(root, runner_info, ("CFBundleName", "TapTests-Runner"))?
+    run_step("renaming the runner", root, ["mv", "${runner}/XCTRunner", "${runner}/TapTests-Runner"], "")?
+    let bundle_info = "${bundle}/Info.plist"
+    run_step("creating the test bundle", root, ["plutil", "-create", "xml1", bundle_info.clone()], "")?
+    set_plist(root, bundle_info, ("CFBundleIdentifier", "${plan.BUNDLE_ID}.uitest"))?
+    set_plist(root, bundle_info, ("CFBundleExecutable", "TapTests"))?
+    set_plist(root, bundle_info, ("CFBundlePackageType", "BNDL"))?
+    say("==> Building the tests\n")?
+    let paths = plan.TestPaths { root: root.clone(), dev: dev.clone(), out: out.clone(), bundle: bundle.clone() }
+    run_step("building the tests", root, plan.swift_tests(paths), "")?
+    run_step("signing the test bundle", root, ["codesign", "--force", "--sign", "-", bundle.clone()], "")?
+    run_step("signing the runner", root, ["codesign", "--force", "--sign", "-", runner.clone()], "")?
+    std.sys.write_text("${out}/TapTests.xctestrun", plan.xctestrun(out))?
+    let log = "${out}/test.log"
+    say("==> Running on $udid (log: $log)\n")?
+    let run_status = run_logged(root, plan.xcodebuild_test(out, udid), log)?
+    let text = std.sys.Fs.read_text(log)?
+    let passed: u64 = 0
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("error: ") || t.starts_with("Executed ") {
+            say("$t\n")?
+        }
+        if t.starts_with("Test Case ") && t.contains(" passed") {
+            passed += 1
+        }
+    }
+    let swift = std.sys.Fs.read_text("${root}/uitest/TapTests.swift")?
+    let expected: u64 = 0
+    for line in swift.lines() {
+        if line.trim().starts_with("func test") {
+            expected += 1
+        }
+    }
+    say("$passed of $expected tests passed\n")?
+    if !succeeded(run_status) {
+        fail Failed { message: "xcodebuild exited with ${describe(run_status)}; the end of ${log} is above" }
+    }
+    if passed != expected {
+        fail Failed { message: "not every test ran ($passed of $expected passed); see ${log}" }
+    }
+}
+
+/// The command table: `args` is the command and its options.
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    }
+    let command = args[0].clone()
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    if command == "sim" {
+        cmd_sim(rest)?
+    } else if command == "device" {
+        cmd_device(rest)?
+    } else if command == "tap-test" {
+        cmd_tap(rest)?
+    } else if command.starts_with("android") {
+        android.dispatch(command, rest)?
+    } else if command == "help" || command == "-h" || command == "--help" {
+        say(usage())?
+    } else {
+        fail Failed { message: "unknown command $command\n\n${usage()}" }
+    }
+    0
+}
+
+/// Entry point: `./run COMMAND [options]`. Prints the failure and exits 1 on any stop.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        dispatch(args)?
+    } catch {
+        Failed { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: a file or process operation failed (see the message above)")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error: simctl printed JSON that this tool cannot read")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: a file this tool reads is malformed")
+            1
+        },
+    }
+}

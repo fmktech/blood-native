@@ -1,0 +1,369 @@
+/// Rule tests for `lights` (Lights Out). Expected values come from docs/contract.md and the
+/// game rules, not from the implementation. The solver in this file is independent of
+/// `Board.press`: it works on raw 25-bit masks.
+namespace lights.lights_tests
+
+/// Cell mask for a single press, computed from the rules: the cell and its orthogonal
+/// neighbours inside the 5x5 grid (no wrap).
+priv fn toggle_mask(cell: u64) -> u64 {
+    let r = cell / 5
+    let c = cell % 5
+    let m: u64 = 1 << cell
+    if r > 0 { m = m | (1 << (cell - 5)) }
+    if r < 4 { m = m | (1 << (cell + 5)) }
+    if c > 0 { m = m | (1 << (cell - 1)) }
+    if c < 4 { m = m | (1 << (cell + 1)) }
+    m
+}
+
+/// Light chasing. For each of the 32 first-row press sets, press under every lit cell of
+/// the previous row for rows 1..4. The puzzle is solved when row 4 ends dark.
+/// Returns the press set as a 25-bit mask, or .None when no press set solves it.
+priv fn solve(bits: u64) -> Option<u64> {
+    let first_sets: u64 = 32
+    let five: u64 = 5
+    for first in 0..first_sets {
+        let presses: u64 = 0
+        let state: u64 = bits
+        for c in 0..five {
+            if ((first >> c) & 1) == 1 {
+                presses = presses | (1 << c)
+                state = state ^ toggle_mask(c)
+            }
+        }
+        for r in 1..five {
+            for c in 0..five {
+                let above = (r - 1) * five + c
+                if ((state >> above) & 1) == 1 {
+                    let cell = r * five + c
+                    presses = presses | (1 << cell)
+                    state = state ^ toggle_mask(cell)
+                }
+            }
+        }
+        if state == 0 {
+            return .Some(presses)
+        }
+    }
+    .None
+}
+
+priv fn board_of(bits: u32) -> lights.Board {
+    lights.Board.from_bits(bits) ?? lights.Board.dark()
+}
+
+/// The dark board with one press applied at `cell`.
+priv fn pressed_once(cell: u64) -> lights.Board {
+    let b = lights.Board.dark()
+    lights.Board.press(mut b, cell)
+    b
+}
+
+/// Snapshot bytes built by hand, so decode tests do not depend on `encode`.
+priv fn raw_snapshot(magic: str, bits: u32, moves: u32, seed: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_str(magic)
+    out.push_u32_le(bits)
+    out.push_u32_le(moves)
+    out.push_u64_le(seed)
+    out
+}
+
+// ---------- press: exact masks on the dark board ----------
+
+test "press on the dark board at a corner (cell 0) lights exactly cells 0, 1, 5" {
+    let b = pressed_once(0)
+    assert lights.Board.raw(b) == 35
+    assert lights.Board.lit(b, 0)
+    assert lights.Board.lit(b, 1)
+    assert lights.Board.lit(b, 5)
+    assert !lights.Board.lit(b, 2)
+    assert !lights.Board.lit(b, 6)
+}
+
+test "press on the dark board at an edge (cell 2) lights exactly cells 1, 2, 3, 7" {
+    assert lights.Board.raw(pressed_once(2)) == 142
+}
+
+test "press on the dark board at the centre (cell 12) lights exactly cells 7, 11, 12, 13, 17" {
+    assert lights.Board.raw(pressed_once(12)) == 145536
+}
+
+test "press on the dark board at the bottom-right corner (cell 24) lights exactly cells 19, 23, 24" {
+    assert lights.Board.raw(pressed_once(24)) == 25690112
+}
+
+test "press does not wrap across rows: cell 4 does not touch cell 5" {
+    let b = pressed_once(4)
+    assert lights.Board.raw(b) == 536
+    assert !lights.Board.lit(b, 5)
+    assert lights.Board.lit(b, 3)
+    assert lights.Board.lit(b, 9)
+}
+
+test "press does not wrap across rows: cell 5 does not touch cell 4" {
+    let b = pressed_once(5)
+    assert lights.Board.raw(b) == 1121
+    assert !lights.Board.lit(b, 4)
+    assert lights.Board.lit(b, 0)
+    assert lights.Board.lit(b, 10)
+    assert lights.Board.lit(b, 6)
+}
+
+// ---------- press: involution, commutation, out-of-range ----------
+
+test "pressing the same cell twice is the identity for all 25 cells on a non-trivial board" {
+    let start = board_of(0x01A5C3E7)
+    for cell in 0..25 {
+        let b = start
+        lights.Board.press(mut b, cell)
+        lights.Board.press(mut b, cell)
+        assert lights.Board.raw(b) == lights.Board.raw(start)
+    }
+}
+
+test "press order does not matter for any pair of cells" {
+    let start = board_of(0x01A5C3E7)
+    for a in 0..25 {
+        for c in 0..25 {
+            let x = start
+            lights.Board.press(mut x, a)
+            lights.Board.press(mut x, c)
+            let y = start
+            lights.Board.press(mut y, c)
+            lights.Board.press(mut y, a)
+            assert lights.Board.raw(x) == lights.Board.raw(y)
+        }
+    }
+}
+
+test "press out of range (cell 25) is a no-op" {
+    let start = board_of(0x01A5C3E7)
+    let b = start
+    lights.Board.press(mut b, 25)
+    assert lights.Board.raw(b) == lights.Board.raw(start)
+}
+
+test "press out of range (cell u64 max) is a no-op" {
+    let start = board_of(0x01A5C3E7)
+    let b = start
+    lights.Board.press(mut b, std.u64.MAX)
+    assert lights.Board.raw(b) == lights.Board.raw(start)
+}
+
+test "lit is false for cells out of range" {
+    let b = board_of(0x01FFFFFF)
+    assert !lights.Board.lit(b, 25)
+    assert !lights.Board.lit(b, std.u64.MAX)
+    assert lights.Board.lit(b, 24)
+}
+
+// ---------- from_bits / raw / solved ----------
+
+test "from_bits rejects bit 25 set" {
+    assert lights.Board.from_bits(33554432).is_none()
+}
+
+test "from_bits rejects std.u32.MAX" {
+    assert lights.Board.from_bits(std.u32.MAX).is_none()
+}
+
+test "from_bits accepts 0 and (1 << 25) - 1" {
+    assert lights.Board.from_bits(0).is_some()
+    assert lights.Board.from_bits(33554431).is_some()
+    assert lights.Board.raw(board_of(33554431)) == 33554431
+}
+
+test "dark board is the solved board and has raw bits 0" {
+    assert lights.Board.raw(lights.Board.dark()) == 0
+    assert lights.Board.solved(lights.Board.dark())
+    assert !lights.Board.solved(pressed_once(0))
+}
+
+// ---------- scramble ----------
+
+test "scramble is never solved for seeds 0..500" {
+    let n: u64 = 501
+    for seed in 0..n {
+        assert !lights.Board.solved(lights.Board.scramble(seed))
+    }
+}
+
+test "scramble is deterministic: the same seed gives the same board" {
+    let n: u64 = 501
+    for seed in 0..n {
+        let x = lights.Board.scramble(seed)
+        let y = lights.Board.scramble(seed)
+        assert lights.Board.raw(x) == lights.Board.raw(y)
+    }
+}
+
+test "scramble gives many distinct boards across seeds 0..500" {
+    let n: u64 = 501
+    let seen = Set.new()
+    for seed in 0..n {
+        seen.insert(lights.Board.raw(lights.Board.scramble(seed)))
+    }
+    assert seen.len() >= 490
+}
+
+test "independent solver discriminates: a single lit cell at 0 is unsolvable" {
+    assert solve(1).is_none()
+}
+
+test "scramble boards are solvable: solver finds presses and replaying them through Game.tap wins" {
+    let n: u64 = 501
+    for seed in 0..n {
+        let board = lights.Board.scramble(seed)
+        let bits = lights.Board.raw(board).to_u64()
+        let found = solve(bits)
+        assert found.is_some()
+        let presses = found ?? 0
+        let g = lights.Game.new(seed)
+        assert lights.Board.raw(g.board) == lights.Board.raw(board)
+        let total: u64 = 25
+        for cell in 0..total {
+            if ((presses >> cell) & 1) == 1 {
+                let ok = lights.Game.tap(mut g, cell)
+                assert ok
+            }
+        }
+        assert lights.Game.won(g)
+    }
+}
+
+// ---------- win detection, tap rules, move counter ----------
+
+test "a new game is not won" {
+    assert !lights.Game.won(lights.Game.new(1))
+}
+
+test "a game one press away from solved is won only after that tap" {
+    let g = lights.Game { board: pressed_once(12), moves: 0, seed: 0 }
+    assert !lights.Game.won(g)
+    let ok = lights.Game.tap(mut g, 12)
+    assert ok
+    assert lights.Game.won(g)
+    assert g.moves == 1
+}
+
+test "after winning, tap returns false and changes neither board nor moves" {
+    let g = lights.Game { board: lights.Board.dark(), moves: 7, seed: 0 }
+    assert lights.Game.won(g)
+    let before = g
+    let ok = lights.Game.tap(mut g, 0)
+    assert !ok
+    assert g == before
+}
+
+test "tap out of range returns false without counting a move" {
+    let g = lights.Game { board: pressed_once(0), moves: 3, seed: 0 }
+    let before = g
+    let ok = lights.Game.tap(mut g, 25)
+    assert !ok
+    assert g == before
+}
+
+test "tap applied to an unsolved game counts one move per tap" {
+    let g = lights.Game { board: pressed_once(0), moves: 0, seed: 0 }
+    assert !lights.Game.won(g)
+    let first = lights.Game.tap(mut g, 24)
+    assert first
+    assert g.moves == 1
+    let second = lights.Game.tap(mut g, 23)
+    assert second
+    assert g.moves == 2
+}
+
+test "move counter saturates at std.u32.MAX" {
+    let g = lights.Game { board: pressed_once(0), moves: std.u32.MAX, seed: 0 }
+    let ok = lights.Game.tap(mut g, 24)
+    assert ok
+    assert g.moves == std.u32.MAX
+    assert !lights.Game.won(g)
+}
+
+// ---------- encode / decode ----------
+
+test "encode produces exactly SNAPSHOT_BYTES bytes" {
+    let g = lights.Game.new(42)
+    assert lights.Game.encode(g).len() == lights.SNAPSHOT_BYTES
+    assert lights.SNAPSHOT_BYTES == 20
+}
+
+test "encode then decode round-trips a mid-game state" {
+    let g = lights.Game.new(42)
+    lights.Game.tap(mut g, 3)
+    lights.Game.tap(mut g, 17)
+    lights.Game.tap(mut g, 24)
+    let enc = lights.Game.encode(g)
+    assert lights.Game.decode(enc.view_of()).is_some()
+    let d = lights.Game.decode(enc.view_of()) ?? lights.Game.new(0)
+    assert d == g
+}
+
+test "encode writes the literal byte layout BLT1, bits LE, moves LE, seed LE" {
+    let g = lights.Game { board: board_of(35), moves: 3, seed: 0x0102030405060708 }
+    let enc = lights.Game.encode(g)
+    assert enc.len() == 20
+    assert enc[0] == 0x42
+    assert enc[1] == 0x4C
+    assert enc[2] == 0x54
+    assert enc[3] == 0x31
+    assert enc[4] == 0x23
+    assert enc[5] == 0x00
+    assert enc[6] == 0x00
+    assert enc[7] == 0x00
+    assert enc[8] == 0x03
+    assert enc[9] == 0x00
+    assert enc[10] == 0x00
+    assert enc[11] == 0x00
+    assert enc[12] == 0x08
+    assert enc[13] == 0x07
+    assert enc[14] == 0x06
+    assert enc[15] == 0x05
+    assert enc[16] == 0x04
+    assert enc[17] == 0x03
+    assert enc[18] == 0x02
+    assert enc[19] == 0x01
+}
+
+test "decode of the hand-built literal layout recovers the game" {
+    let raw = raw_snapshot("BLT1", 35, 3, 0x0102030405060708)
+    let d = lights.Game.decode(raw.view_of()) ?? lights.Game.new(0)
+    assert lights.Board.raw(d.board) == 35
+    assert d.moves == 3
+    assert d.seed == 0x0102030405060708
+}
+
+test "decode returns None for empty input" {
+    let empty = std.bytes.Bytes.new()
+    assert lights.Game.decode(empty.view_of()).is_none()
+}
+
+test "decode returns None for a truncated snapshot (19 bytes)" {
+    let enc = lights.Game.encode(lights.Game.new(9))
+    let short = enc.slice(0, 19)
+    assert lights.Game.decode(short.view_of()).is_none()
+}
+
+test "decode returns None for an over-long snapshot (21 bytes)" {
+    let enc = lights.Game.encode(lights.Game.new(9))
+    enc.push(0)
+    assert lights.Game.decode(enc.view_of()).is_none()
+}
+
+test "decode returns None for a wrong magic" {
+    let raw = raw_snapshot("BLT2", 35, 3, 5)
+    assert lights.Game.decode(raw.view_of()).is_none()
+}
+
+test "decode returns None when bit 25 is set" {
+    let raw = raw_snapshot("BLT1", 33554432, 0, 5)
+    assert lights.Game.decode(raw.view_of()).is_none()
+}
+
+test "decode returns None when high bits are all set" {
+    let raw = raw_snapshot("BLT1", std.u32.MAX, 0, 5)
+    assert lights.Game.decode(raw.view_of()).is_none()
+}

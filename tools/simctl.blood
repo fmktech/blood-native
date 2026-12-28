@@ -1,0 +1,107 @@
+/// Pure reading of `xcrun simctl list -j`: which device has a name, which runtime and which
+/// iPhone type to create a new one with. No process or file access here.
+namespace bloodtools.simctl
+
+/// The value under `key` of the object `v`, or None.
+fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+/// The members of the array or object `v`, in order (objects give their values).
+fn children(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                out.push(values.get(i).clone())
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+    out
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    member(v, key).and_then({ move x => x.as_str() }) ?? ""
+}
+
+/// The UDID of the available simulator whose name is `name`, or None.
+pub fn find_udid(listing: str, name: str) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Value.parse(listing)?
+    let devices = member(root, "devices") ?? return .None
+    for runtime in children(devices) {
+        for dev in children(runtime) {
+            let available = member(dev, "isAvailable").and_then({ move x => x.as_bool() }) ?? false
+            if available && text_of(dev, "name") == name {
+                return .Some(text_of(dev, "udid"))
+            }
+        }
+    }
+    .None
+}
+
+/// A number read from a version part; anything unreadable counts as 0.
+fn part_number(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+/// A comparable number for a dotted version: "26.3.1" gives 26003.
+pub fn version_score(version: str) -> u64 {
+    let parts = version.split(".")
+    let major = if parts.len() > 0 { part_number(parts[0]) } else { 0 }
+    let minor = if parts.len() > 1 { part_number(parts[1]) } else { 0 }
+    major * 1000 + minor
+}
+
+/// The identifier of the newest available iOS simulator runtime, or None.
+pub fn ios_runtime(listing: str) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Value.parse(listing)?
+    let runtimes = member(root, "runtimes") ?? return .None
+    let best_id = ""
+    let best_score: u64 = 0
+    for rt in children(runtimes) {
+        let available = member(rt, "isAvailable").and_then({ move x => x.as_bool() }) ?? false
+        if available && text_of(rt, "platform") == "iOS" {
+            let score = version_score(text_of(rt, "version"))
+            if score > best_score {
+                best_score = score
+                best_id = text_of(rt, "identifier")
+            }
+        }
+    }
+    if best_id == "" { .None } else { .Some(best_id) }
+}
+
+/// Identifiers of the iPhone device types to try, the phones this project uses first.
+pub fn iphone_types(listing: str) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Value.parse(listing)?
+    let types = member(root, "devicetypes") ?? return Vec.new()
+    let all = children(types)
+    let out: Vec<str> = Vec.new()
+    for want in ["iPhone-17", "iPhone-16", "iPhone-15"] {
+        for t in all {
+            let id = text_of(t, "identifier")
+            if id.ends_with(".SimDeviceType.${want}") && !out.contains(id) {
+                out.push(id)
+            }
+        }
+    }
+    for t in all {
+        let id = text_of(t, "identifier")
+        if text_of(t, "productFamily") == "iPhone" && !out.contains(id) {
+            out.push(id)
+        }
+    }
+    out
+}

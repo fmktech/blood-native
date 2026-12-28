@@ -1,0 +1,243 @@
+/// Drives the real `bloodlights.Model` through `ui.ios.Surface`, the way the iOS host does, with
+/// no window: layout, taps, wins, accessibility and the toggle animation.
+namespace bloodlights.app_tests
+
+const FRAME_NS: u64 = 16_666_667
+
+priv fn wire(kind: u32, x: f32, y: f32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns }
+}
+
+/// Routes one host event and draws the frame it asks for.
+priv fn send(mut surf: ui.ios.Surface<bloodlights.Msg>, mut m: bloodlights.Model, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    ui.ios.route(mut surf.window, mut m, ev)
+    surf.frame(m, 0)
+}
+
+priv fn tap(mut surf: ui.ios.Surface<bloodlights.Msg>, mut m: bloodlights.Model, at: (f32, f32), t: u64) needs { ui.WindowHost } {
+    send(mut surf, mut m, wire(ui.engine.EV_DOWN, at.0, at.1, t))
+    send(mut surf, mut m, wire(ui.engine.EV_UP, at.0, at.1, t + 50_000_000))
+}
+
+/// A `w` by `h` surface showing `m`.
+priv fn open(mut m: bloodlights.Model, w: f32, h: f32) -> ui.ios.Surface<bloodlights.Msg> needs { ui.WindowHost } {
+    let surf = ui.ios.Surface.new<bloodlights.Msg>(256, .Dark)
+    send(mut surf, mut m, wire(ui.engine.EV_RESIZE, w, h, 10))
+    surf
+}
+
+/// Swaps the model's game and redraws.
+priv fn show(mut surf: ui.ios.Surface<bloodlights.Msg>, mut m: bloodlights.Model, game: lights.Game) needs { ui.WindowHost } {
+    m.game = game
+    surf.window.invalidate()
+    surf.frame(m, 0)
+}
+
+priv fn started() -> bloodlights.Model {
+    let empty: [u8; 0] = []
+    let m = bloodlights.Model.restore(empty)
+    m.observe(12345)
+    m
+}
+
+/// A board one press of `cell` away from solved.
+priv fn one_press_from_solved(cell: u64) -> lights.Game {
+    let board = lights.Board.dark()
+    board.press(cell)
+    lights.Game { board, moves: 0, seed: 1 }
+}
+
+priv fn cell_label(cell: u64) -> str {
+    "Row ${cell / lights.SIDE + 1}, column ${cell % lights.SIDE + 1}"
+}
+
+/// The bytes a wire node names, or "" when they are out of range.
+priv fn text_at(bytes: [u8], at: u32, len: u32) -> str {
+    std.text.from_utf8_slice(bytes[at.to_u64()..(at + len).to_u64()]) ?? ""
+}
+
+/// The accessibility node UIKit is given under `label`.
+priv fn node(surf: ui.ios.Surface<bloodlights.Msg>, label: str) -> Option<ui.engine.A11yNode> {
+    let bytes = surf.window.a11y.curr.name_bytes()
+    for n in surf.shell.a11y_nodes {
+        if text_at(bytes, n.label_at, n.label_len) == label { return .Some(n) }
+    }
+    .None
+}
+
+priv fn value(surf: ui.ios.Surface<bloodlights.Msg>, label: str) -> str {
+    let .Some(n) = node(surf, label) else { return "missing" }
+    text_at(surf.window.a11y.curr.name_bytes(), n.value_at, n.value_len)
+}
+
+/// Where `label` sits on screen; empty when it is missing.
+priv fn bounds(surf: ui.ios.Surface<bloodlights.Msg>, label: str) -> ui.Rect {
+    let .Some(n) = node(surf, label) else { return ui.Rect.zero() }
+    ui.Rect.new(n.x, n.y, n.w, n.h)
+}
+
+priv fn centre(surf: ui.ios.Surface<bloodlights.Msg>, label: str) -> (f32, f32) {
+    let r = bounds(surf, label)
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+/// Every cell and New game answer a tap at their centre, and nothing moves on a win.
+priv fn plays_at(w: f32, h: f32) needs { ui.WindowHost } {
+    let m = started()
+    let surf = open(mut m, w, h)
+    assert m.take_dirty() && !m.take_dirty()
+    assert surf.shell.a11y_nodes.len() == 29
+    let rule_at = centre(surf, "Turn every light off")
+    let new_game_at = centre(surf, "New game")
+    for cell in 0..lights.CELLS {
+        let want = m.game.board
+        want.press(cell)
+        let at = centre(surf, cell_label(cell))
+        assert at.0 > 0.0 && at.1 > 0.0 && at.0 < w && at.1 < h
+        let box = bounds(surf, cell_label(cell))
+        assert box.w >= 44.0 && box.h >= 44.0
+        tap(mut surf, mut m, at, 1_000_000_000 * (cell + 1))
+        assert m.game.board == want
+        assert m.game.moves.to_u64() == cell + 1
+        assert m.take_dirty()
+        assert centre(surf, "New game") == new_game_at
+    }
+
+    let before = m.game
+    tap(mut surf, mut m, new_game_at, 40_000_000_000)
+    assert m.game.moves == 0 && m.game.seed != before.seed && m.game.board != before.board
+    assert m.take_dirty()
+
+    show(mut surf, mut m, one_press_from_solved(12))
+    let last = centre(surf, cell_label(12))
+    tap(mut surf, mut m, last, 50_000_000_000)
+    assert m.game.won() && m.take_dirty()
+    assert centre(surf, "Lights out! Solved in 1 move") == rule_at
+    assert centre(surf, "New game") == new_game_at
+    tap(mut surf, mut m, last, 51_000_000_000)
+    assert m.game.won() && m.game.moves == 1 && !m.take_dirty()
+}
+
+test "every cell and New game answer taps on a 402x780 phone" {
+    provide { ui.WindowHost } { plays_at(402.0, 780.0) }
+}
+
+test "every cell and New game answer taps on a 375x600 phone" {
+    provide { ui.WindowHost } { plays_at(375.0, 600.0) }
+}
+
+test "every cell and New game answer taps on a 1024x1300 tablet" {
+    provide { ui.WindowHost } { plays_at(1024.0, 1300.0) }
+}
+
+test "an empty snapshot shows only the background until observe starts a game" {
+    provide { ui.WindowHost } {
+        let empty: [u8; 0] = []
+        let m = bloodlights.Model.restore(empty)
+        assert !m.ready && !m.dirty
+        let surf = open(mut m, 402.0, 780.0)
+        assert surf.shell.a11y_nodes.len() == 0
+        assert surf.shell.core.fb.quads.len() == 1
+        m.observe(12345)
+        assert m.ready && m.dirty && !m.game.won()
+    }
+}
+
+test "restore brings back an encoded game without marking it dirty" {
+    let m = started()
+    let _ = m.game.tap(7)
+    let back = bloodlights.Model.restore(m.game.encode())
+    assert back.ready && back.game == m.game && !back.dirty
+}
+
+test "cells and the move count expose their state as accessibility values" {
+    provide { ui.WindowHost } {
+        let m = started()
+        let surf = open(mut m, 402.0, 780.0)
+        show(mut surf, mut m, one_press_from_solved(0))
+        assert value(surf, cell_label(0)) == "on"
+        assert value(surf, cell_label(12)) == "off"
+        assert value(surf, "Moves") == "0"
+        tap(mut surf, mut m, centre(surf, cell_label(12)), 1_000_000_000)
+        assert value(surf, cell_label(12)) == "on"
+        assert value(surf, "Moves") == "1"
+    }
+}
+
+/// Text painted by the frame: 4 text rows, 25 cell names and the New game label, in that order.
+priv fn runs_are_placed(surf: ui.ios.Surface<bloodlights.Msg>) {
+    let runs = surf.shell.core.fb.runs
+    assert runs.len() == 30
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let is_cell = i >= 4 && i < 29
+        // A cell's name is for screen readers only: no visible ink, and every other run has some.
+        assert r.rgba[3] == (if is_cell { 0 } else { 255 })
+        if is_cell { continue }
+        // Hosts top-align a run they may wrap and centre one they keep on a single line.
+        let height = std.simd.f32x4.to_array(r.rect)[3]
+        assert !ui.engine.text_run_is_wrapped(r.align, r.size_milli.to_f32() / 16.0, height)
+    }
+}
+
+test "visible labels are centred single lines and cell names are fully transparent" {
+    provide { ui.WindowHost } {
+        let m = started()
+        let surf = open(mut m, 402.0, 780.0)
+        runs_are_placed(surf)
+        let button = bounds(surf, "New game")
+        assert button.h >= 48.0
+        let label = std.simd.f32x4.to_array(surf.shell.core.fb.runs[29].rect)
+        assert std.f32.abs((label[1] + label[3] * 0.5) - (button.y + button.h * 0.5)) <= 0.5
+        show(mut surf, mut m, lights.Game { board: lights.Board.dark(), moves: 7, seed: 1 })
+        assert node(surf, "Lights out! Solved in 7 moves") is .Some(_)
+        runs_are_placed(surf)
+    }
+}
+
+/// The red of the first cell's fill, and its drawn width. Quad 0 is the background.
+priv fn first_cell(surf: ui.ios.Surface<bloodlights.Msg>) -> (f32, f32) {
+    let q = surf.shell.core.fb.quads[1]
+    (std.simd.f16x4.to_array(q.fill)[0].to_f32(), std.simd.f32x4.to_array(q.rect)[2])
+}
+
+priv fn wants_frame(surf: ui.ios.Surface<bloodlights.Msg>) -> bool {
+    (surf.requests(0, false) & ui.ios.REQ_WANTS_FRAME) != 0
+}
+
+test "turning a cell off fades and shrinks it over several frames, then stops asking for frames" {
+    provide { ui.WindowHost } {
+        let m = started()
+        let surf = open(mut m, 402.0, 780.0)
+        show(mut surf, mut m, one_press_from_solved(0))
+        // A redraw retargets the springs: let them land before measuring.
+        let t: u64 = 1_000_000_000
+        for _ in 0..60 {
+            t += FRAME_NS
+            send(mut surf, mut m, wire(ui.engine.EV_TICK, 0.0, 0.0, t))
+        }
+        assert !wants_frame(surf)
+        let lit = first_cell(surf)
+        assert lit.0 > 0.9
+
+        tap(mut surf, mut m, centre(surf, cell_label(0)), t)
+        t += 50_000_000
+        assert wants_frame(surf)
+        let last = lit
+        let between: u64 = 0
+        let frames: u64 = 0
+        while wants_frame(surf) && frames < 120 {
+            t += FRAME_NS
+            frames += 1
+            send(mut surf, mut m, wire(ui.engine.EV_TICK, 0.0, 0.0, t))
+            let now = first_cell(surf)
+            // Never brighter or larger than the frame before: no overshoot, no flash.
+            assert now.0 <= last.0 && now.1 <= last.1
+            if now.0 < 0.9 && now.0 > 0.05 { between += 1 }
+            last = now
+        }
+        assert between >= 3
+        assert frames < 60 && !wants_frame(surf)
+        assert last.0 < 0.03 && last.1 < lit.1
+    }
+}

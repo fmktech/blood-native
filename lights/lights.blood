@@ -1,0 +1,194 @@
+namespace lights
+
+/// Board side length in cells.
+pub const SIDE: u64 = 5
+
+/// Number of cells on the board.
+pub const CELLS: u64 = 25
+
+/// Exact size of an encoded snapshot: magic, board bits, moves, seed.
+pub const SNAPSHOT_BYTES: u64 = 20
+
+/// Bits used by a board: one per cell.
+priv const BOARD_MASK: u32 = 0x1FFFFFF
+
+/// The four-byte snapshot magic.
+priv const MAGIC_0: u8 = 'B'
+priv const MAGIC_1: u8 = 'L'
+priv const MAGIC_2: u8 = 'T'
+priv const MAGIC_3: u8 = '1'
+
+/// A 5x5 Lights Out board. Bit `row * SIDE + col` is 1 when that cell is lit.
+/// Bits 25..31 are always 0.
+@derive(Copy, Eq, Show) pub struct Board { priv bits: u32 }
+
+/// The solved board, with every cell dark.
+pub fn Board.dark() -> Board {
+    Board { bits: 0 }
+}
+
+/// A board from raw bits, or `.None` when any bit above 24 is set.
+pub fn Board.from_bits(bits: u32) -> Option<Board> {
+    if bits > BOARD_MASK {
+        return .None
+    }
+    .Some(Board { bits: bits })
+}
+
+/// The raw bit pattern of a board.
+pub fn Board.raw(b: Board) -> u32 {
+    b.bits
+}
+
+/// True when the cell is lit. False for any cell at or past `CELLS`.
+pub fn Board.lit(b: Board, cell: u64) -> bool {
+    if cell >= CELLS {
+        return false
+    }
+    (b.bits & bit(cell)) != 0
+}
+
+/// Flips a cell and its orthogonal neighbours, without wrapping between rows.
+/// Does nothing when `cell` is at or past `CELLS`.
+pub fn Board.press(mut b: Board, cell: u64) {
+    if cell >= CELLS {
+        return ()
+    }
+    let row: u64 = cell / SIDE
+    let col: u64 = cell % SIDE
+    toggle(mut b, cell)
+    if row > 0 {
+        toggle(mut b, cell - SIDE)
+    }
+    if row + 1 < SIDE {
+        toggle(mut b, cell + SIDE)
+    }
+    if col > 0 {
+        toggle(mut b, cell - 1)
+    }
+    if col + 1 < SIDE {
+        toggle(mut b, cell + 1)
+    }
+}
+
+/// True when every cell is dark.
+pub fn Board.solved(b: Board) -> bool {
+    b.bits == 0
+}
+
+/// A solvable board made by pressing random cells on the dark board.
+/// Deterministic for a given seed, and never solved.
+pub fn Board.scramble(seed: u64) -> Board {
+    let state: u64 = seed
+    for _ in 0..8 {
+        let r: u64 = splitmix_next(mut state)
+        let b: Board = Board.dark()
+        for cell in 0..CELLS {
+            if ((r >> cell) & 1) == 1 {
+                Board.press(mut b, cell)
+            }
+        }
+        if !Board.solved(b) {
+            return b
+        }
+    }
+    let centre: Board = Board.dark()
+    Board.press(mut centre, SIDE * (SIDE / 2) + SIDE / 2)
+    centre
+}
+
+/// Game state: the board, the number of taps applied, and the seed it started from.
+@derive(Copy, Eq, Show) pub struct Game { pub board: Board, pub moves: u32, pub seed: u64 }
+
+/// A new game from a seed: a scrambled board with 0 moves.
+pub fn Game.new(seed: u64) -> Game {
+    Game { board: Board.scramble(seed), moves: 0, seed: seed }
+}
+
+/// Taps a cell. Returns true when applied. Returns false and changes nothing when the
+/// game is already won or `cell` is at or past `CELLS`. The move count saturates.
+pub fn Game.tap(mut g: Game, cell: u64) -> bool {
+    if Game.won(g) || cell >= CELLS {
+        return false
+    }
+    Board.press(mut g.board, cell)
+    if g.moves < std.u32.MAX {
+        g.moves += 1
+    }
+    true
+}
+
+/// True when the board is solved.
+pub fn Game.won(g: Game) -> bool {
+    Board.solved(g.board)
+}
+
+/// Encodes a game as exactly `SNAPSHOT_BYTES` bytes: "BLT1", bits u32 LE, moves u32 LE, seed u64 LE.
+pub fn Game.encode(g: Game) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SNAPSHOT_BYTES)
+    out.push_str("BLT1")
+    out.push_u32_le(Board.raw(g.board))
+    out.push_u32_le(g.moves)
+    out.push_u64_le(g.seed)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a snapshot. Returns `.None` on a wrong length, a wrong magic, or board bits above 24.
+/// Never traps on arbitrary input.
+pub fn Game.decode(data: [u8]) -> Option<Game> {
+    if data.len() != SNAPSHOT_BYTES {
+        return .None
+    }
+    if data[0] != MAGIC_0 || data[1] != MAGIC_1 || data[2] != MAGIC_2 || data[3] != MAGIC_3 {
+        return .None
+    }
+    let bits: u32 = read_u32_le(data, 4)
+    let .Some(board) = Board.from_bits(bits) else {
+        return .None
+    }
+    let moves: u32 = read_u32_le(data, 8)
+    let seed: u64 = read_u64_le(data, 12)
+    .Some(Game { board: board, moves: moves, seed: seed })
+}
+
+/// The bit for a cell. Only valid for cell < CELLS.
+priv fn bit(cell: u64) -> u32 {
+    let one: u32 = 1
+    one << cell.to_u32()
+}
+
+/// Flips one cell's bit. Does nothing when the cell is at or past `CELLS`.
+priv fn toggle(mut b: Board, cell: u64) {
+    if cell >= CELLS {
+        return ()
+    }
+    b.bits ^= bit(cell)
+}
+
+/// One SplitMix64 step: advances `state` by the golden-ratio gamma and returns the mixed output.
+@overflow(wrap)
+priv fn splitmix_next(mut state: u64) -> u64 {
+    state += 0x9E3779B97F4A7C15
+    let z: u64 = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// Reads four bytes at `at` as a little-endian u32. Caller checks the length.
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4 {
+        v |= data[at + i].to_u32() << (i * 8).to_u32()
+    }
+    v
+}
+
+/// Reads eight bytes at `at` as a little-endian u64. Caller checks the length.
+priv fn read_u64_le(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v |= data[at + i].to_u64() << (i * 8)
+    }
+    v
+}

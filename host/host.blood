@@ -1,0 +1,101 @@
+/// The process entry point, the application and scene delegate, and the window.
+///
+/// `main` is a reserved export name, so the program is linked with `-Wl,-e,_blood_app_main`.
+namespace bloodhost
+
+/// One class serves as application delegate and scene delegate. `host/Info.plist` names it too.
+const DELEGATE_CLASS: std.ffi.CStr = c"BloodLightsHost"
+/// Return and argument types of `scene:willConnectToSession:options:`.
+const CONNECT_TYPES: std.ffi.CStr = c"v@:@@@"
+/// The same for the scene delegate methods that take only the scene.
+const SCENE_TYPES: std.ffi.CStr = c"v@:@"
+/// Keys under which the delegate keeps its window and its game view.
+const WINDOW_KEY: std.ffi.CStr = c"window"
+const SCREEN_KEY: std.ffi.CStr = c"screen"
+/// The saved game, inside Application Support.
+const SNAPSHOT_NAME: std.ffi.CStr = c"game.blt"
+/// Process status when an Objective-C class cannot be created.
+const EXIT_NO_CLASS: i32 = 1
+
+/// Addresses of this file's Objective-C method implementations.
+pub extern service Imps {
+    @c_symbol("app_scene_connect") fn connect() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj, Option<bloodhost.uikit.Obj>, Option<bloodhost.uikit.Obj>) -> ()>
+    @c_symbol("app_scene_active") fn active() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj) -> ()>
+    @c_symbol("app_scene_inactive") fn inactive() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj) -> ()>
+    @c_symbol("app_scene_disconnect") fn disconnect() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj) -> ()>
+}
+
+/// Starts UIKit; returns only when a class cannot be created.
+@export("blood_app_main")
+pub fn start(argc: i32, argv: u64) -> i32 {
+    provide { bloodhost.uikit.Kit, Imps, bloodhost.screen.Imps } {
+        if !register_delegate() || !bloodhost.screen.register_view() {
+            bloodhost.uikit.log("Blood Lights: cannot create its Objective-C classes")
+            return EXIT_NO_CLASS
+        }
+        bloodhost.uikit.Kit.application_main(argc, argv, .None, bloodhost.uikit.new_string(DELEGATE_CLASS))
+    }
+}
+
+/// Creates the delegate class. It does not declare `UIApplicationDelegate`: UIKit keeps no runtime
+/// object for that protocol, and only looks for the methods.
+priv fn register_delegate() -> bool needs { bloodhost.uikit.Kit, Imps } {
+    let .Some(class) = bloodhost.uikit.Kit.allocate_class(bloodhost.uikit.Kit.responder_class(), DELEGATE_CLASS, 0) else { return false }
+    let .Some(scene_delegate) = bloodhost.uikit.Kit.find_protocol(c"UIWindowSceneDelegate") else { return false }
+    let ok = bloodhost.uikit.Kit.add_protocol(class, scene_delegate)
+        && bloodhost.uikit.Kit.add_method3(class, bloodhost.uikit.Kit.selector(c"scene:willConnectToSession:options:"), Imps.connect(), CONNECT_TYPES)
+        && bloodhost.uikit.Kit.add_method1(class, bloodhost.uikit.Kit.selector(c"sceneDidBecomeActive:"), Imps.active(), SCENE_TYPES)
+        && bloodhost.uikit.Kit.add_method1(class, bloodhost.uikit.Kit.selector(c"sceneWillResignActive:"), Imps.inactive(), SCENE_TYPES)
+        && bloodhost.uikit.Kit.add_method1(class, bloodhost.uikit.Kit.selector(c"sceneDidDisconnect:"), Imps.disconnect(), SCENE_TYPES)
+    if ok { bloodhost.uikit.Kit.register_class(class) }
+    ok
+}
+
+/// Shows the game in a new window. The delegate owns the window, so both go away with the scene.
+@c_fn("app_scene_connect")
+pub fn scene_connect(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel, scene: bloodhost.uikit.Obj, session: Option<bloodhost.uikit.Obj>, options: Option<bloodhost.uikit.Obj>) {
+    provide { bloodhost.uikit.Kit } {
+        let controller = bloodhost.uikit.Kit.init(bloodhost.uikit.Kit.alloc(bloodhost.uikit.Kit.view_controller_class()))
+        let window = bloodhost.uikit.Kit.init_window(bloodhost.uikit.Kit.alloc(bloodhost.uikit.Kit.window_class()), scene)
+        bloodhost.uikit.Kit.set_root_controller(window, controller)
+        if bloodhost.screen.add_to(bloodhost.uikit.Kit.controller_view(controller), snapshot_url()) is .Some(screen) {
+            bloodhost.uikit.Kit.associate(this, bloodhost.uikit.Kit.selector(SCREEN_KEY), screen, bloodhost.uikit.ASSOCIATION_RETAIN)
+        }
+        bloodhost.uikit.Kit.release(controller)
+        bloodhost.uikit.Kit.associate(this, bloodhost.uikit.Kit.selector(WINDOW_KEY), window, bloodhost.uikit.ASSOCIATION_RETAIN)
+        bloodhost.uikit.Kit.release(window)
+        bloodhost.uikit.Kit.make_key_and_visible(window)
+    }
+}
+
+@c_fn("app_scene_active")
+pub fn scene_active(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel, scene: bloodhost.uikit.Obj) {
+    provide { bloodhost.uikit.Kit } {
+        if bloodhost.uikit.Kit.associated(this, bloodhost.uikit.Kit.selector(SCREEN_KEY)) is .Some(screen) { bloodhost.screen.resume(screen) }
+    }
+}
+
+@c_fn("app_scene_inactive")
+pub fn scene_inactive(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel, scene: bloodhost.uikit.Obj) {
+    provide { bloodhost.uikit.Kit } {
+        if bloodhost.uikit.Kit.associated(this, bloodhost.uikit.Kit.selector(SCREEN_KEY)) is .Some(screen) { bloodhost.screen.suspend(screen) }
+    }
+}
+
+@c_fn("app_scene_disconnect")
+pub fn scene_disconnect(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel, scene: bloodhost.uikit.Obj) {
+    provide { bloodhost.uikit.Kit } {
+        if bloodhost.uikit.Kit.associated(this, bloodhost.uikit.Kit.selector(SCREEN_KEY)) is .Some(screen) { bloodhost.screen.stop(screen) }
+    }
+}
+
+/// Where the game is saved, creating the directory. `.None` when iOS refuses it: the game still
+/// runs, and the screen logs that it cannot save.
+priv fn snapshot_url() -> Option<bloodhost.uikit.Obj> needs { bloodhost.uikit.Kit } {
+    let manager = bloodhost.uikit.Kit.default_file_manager(bloodhost.uikit.Kit.file_manager_class())
+    let .Some(directory) = bloodhost.uikit.Kit.directory_url(manager, bloodhost.uikit.APPLICATION_SUPPORT_DIRECTORY, bloodhost.uikit.USER_DOMAIN_MASK, .None, true, .None) else { return .None }
+    let name = bloodhost.uikit.new_string(SNAPSHOT_NAME)
+    let url = bloodhost.uikit.Kit.append_path(directory, name)
+    bloodhost.uikit.Kit.release(name)
+    url
+}

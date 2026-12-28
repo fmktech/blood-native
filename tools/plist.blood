@@ -1,0 +1,101 @@
+/// Renders the app's Info.plist from typed values. The keys and values are those of the
+/// host/Info.plist this tool replaces; `plutil -convert json` on both must agree.
+namespace bloodtools.plist
+
+/// Everything the Info.plist of the game needs. Fixed keys (status bar, dark UI) are not fields.
+pub struct Spec {
+    bundle_id: str,
+    executable: str,
+    name: str,
+    display_name: str,
+    version: str,
+    build: str,
+    min_os: str,
+    delegate_class: str,
+    scene_name: str,
+    portrait_only: bool,
+    launch_screen: bool,
+}
+
+/// The Blood Lights app, as host/Info.plist describes it.
+pub fn bloodlights() -> Spec {
+    Spec {
+        bundle_id: "dev.local.bloodlights",
+        executable: "BloodLights",
+        name: "BloodLights",
+        display_name: "Blood Lights",
+        version: "0.1",
+        build: "1",
+        min_os: "17.4",
+        delegate_class: "BloodLightsHost",
+        scene_name: "Main",
+        portrait_only: true,
+        launch_screen: true,
+    }
+}
+
+/// `s` with the characters that may not appear raw in XML text replaced.
+pub fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn line(mut out: str, depth: u64, text: str) {
+    for _ in 0..depth {
+        out.push("\t")
+    }
+    out.push(text)
+    out.push("\n")
+}
+
+fn string_key(mut out: str, depth: u64, key: str, value: str) {
+    line(mut out, depth, "<key>${escape(key)}</key><string>${escape(value)}</string>")
+}
+
+fn bool_key(mut out: str, depth: u64, key: str, value: bool) {
+    let v = if value { "true" } else { "false" }
+    line(mut out, depth, "<key>${escape(key)}</key><${v}/>")
+}
+
+/// The full Info.plist text for `spec`.
+pub fn render(spec: Spec) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    string_key(mut out, 1, "CFBundleDevelopmentRegion", "en")
+    string_key(mut out, 1, "CFBundleIdentifier", spec.bundle_id)
+    string_key(mut out, 1, "CFBundleExecutable", spec.executable)
+    string_key(mut out, 1, "CFBundleName", spec.name)
+    string_key(mut out, 1, "CFBundleDisplayName", spec.display_name)
+    string_key(mut out, 1, "CFBundleInfoDictionaryVersion", "6.0")
+    string_key(mut out, 1, "CFBundlePackageType", "APPL")
+    string_key(mut out, 1, "CFBundleShortVersionString", spec.version)
+    string_key(mut out, 1, "CFBundleVersion", spec.build)
+    bool_key(mut out, 1, "LSRequiresIPhoneOS", true)
+    string_key(mut out, 1, "MinimumOSVersion", spec.min_os)
+    line(mut out, 1, "<key>UIDeviceFamily</key><array><integer>1</integer></array>")
+    if spec.launch_screen {
+        line(mut out, 1, "<key>UILaunchScreen</key><dict/>")
+    }
+    if spec.portrait_only {
+        line(mut out, 1, "<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>")
+    }
+    string_key(mut out, 1, "UIUserInterfaceStyle", "Dark")
+    string_key(mut out, 1, "UIStatusBarStyle", "UIStatusBarStyleLightContent")
+    bool_key(mut out, 1, "UIViewControllerBasedStatusBarAppearance", false)
+    line(mut out, 1, "<key>UIApplicationSceneManifest</key>")
+    line(mut out, 1, "<dict>")
+    bool_key(mut out, 2, "UIApplicationSupportsMultipleScenes", false)
+    line(mut out, 2, "<key>UISceneConfigurations</key>")
+    line(mut out, 2, "<dict>")
+    line(mut out, 3, "<key>UIWindowSceneSessionRoleApplication</key>")
+    line(mut out, 3, "<array>")
+    line(mut out, 4, "<dict>")
+    string_key(mut out, 5, "UISceneConfigurationName", spec.scene_name)
+    string_key(mut out, 5, "UISceneDelegateClassName", spec.delegate_class)
+    line(mut out, 4, "</dict>")
+    line(mut out, 3, "</array>")
+    line(mut out, 2, "</dict>")
+    line(mut out, 1, "</dict>")
+    out.push("</dict>\n</plist>\n")
+    out
+}

@@ -1,0 +1,4 @@
+Workspace {
+    members: ["lights", "app", "host", "android", "android/apk", "tools"]
+    toolchain: "0.0.25"
+}
