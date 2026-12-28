@@ -1,0 +1,12 @@
+/// Tests for the pure part of the web command.
+namespace bloodtools.web_tests
+
+test "compiler and linker come from the same LLVM when one is given" {
+    let argv = bloodtools.web.module_argv("/b/blood", "/llvm", "/out")
+    assert argv[1] == "BLOOD_CC=/llvm/clang" && argv[2] == "BLOOD_WASM_LD=/llvm/wasm-ld"
+    assert argv.contains("wasm32-unknown-unknown") && argv[argv.len() - 1] == "/out/surface.wasm"
+}
+
+test "without one Blood finds its own" {
+    assert bloodtools.web.module_argv("/b/blood", "", "/out")[1] == "/b/blood"
+}

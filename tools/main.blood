@@ -32,6 +32,8 @@ pub fn usage() -> str {
     t.push("        show this text\n\n")
     t.push("The simulator NAME defaults to \"BloodLights POC\" and is created when missing.\n\n")
     t.push(android.usage())
+    t.push("\n")
+    t.push(web.usage())
     t
 }
 
@@ -387,6 +389,8 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         cmd_device(rest)?
     } else if command == "tap-test" {
         cmd_tap(rest)?
+    } else if command == "web" {
+        web.run(rest)?
     } else if command.starts_with("android") {
         android.dispatch(command, rest)?
     } else if command == "help" || command == "-h" || command == "--help" {
