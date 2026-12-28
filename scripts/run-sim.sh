@@ -30,9 +30,10 @@ find_device() {
 
 # Tries likely phones first, then every iPhone type Xcode knows; the runtime rejects unsupported ones.
 create_device() {
-    local type
+    local type udid
     while IFS= read -r type; do
-        xcrun simctl create "$DEVICE_NAME" "$type" "$1" 2>/dev/null && return 0
+        # simctl prints some errors on stdout, so only pass on the output of a success.
+        udid=$(xcrun simctl create "$DEVICE_NAME" "$type" "$1" 2>/dev/null) && echo "$udid" && return 0
     done < <(
         printf 'com.apple.CoreSimulator.SimDeviceType.iPhone-%s\n' 17 16 15
         xcrun simctl list devicetypes | sed -nE 's/^iPhone.*\((com\.apple[^)]*)\)$/\1/p'

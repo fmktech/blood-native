@@ -43,7 +43,7 @@ scripts/run-sim.sh
 scripts/tap-test.sh
 ```
 
-Use the scripts for iOS for now: `./run sim` still links a view controller that `host/` has replaced.
+If Blood reports `dlopen refused` for an Intel Homebrew LLVM, set `BLOOD_CC="$(xcrun -f clang)"`. Use the scripts for iOS for now: `./run sim` still links a view controller that `host/` has replaced.
 
 **Web** (needs a `wasm-ld` that matches your clang; on Linux the Android NDK's pair is used when installed):
 
@@ -58,4 +58,4 @@ Use the scripts for iOS for now: `./run sim` still links a view controller that 
 - The hosts are written for this one app. A second app would have to copy and edit them.
 - On Android, Back, a force stop or swiping the app away loses the game, and screen readers see nothing.
 - The web version does not save the game: reloading the page starts a new one. It was tested in Chromium only.
-- Android has only run on an emulator. The iOS code here has not been rebuilt since the Android work was added.
+- iOS and Android have only run in a simulator and an emulator, not on phones.
