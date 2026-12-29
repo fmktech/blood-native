@@ -12,6 +12,9 @@ runs on. Blood itself is pre-alpha; this repository is pinned to 0.0.25. It is n
 
 The same `lights/` and `app/` code on all three. Boards differ because each game starts at random. Click for the full-size video.
 
+**The video shows an earlier build.** It was made when the phone apps still used upstream's Objective-C and C hosts and renderers, and the
+APK was made with Android's SDK and NDK. The game is the same; what runs it on phones has since been replaced as described below.
+
 ## What is shared
 
 | Folder | Runs on | What it is | Lines of Blood |
@@ -27,7 +30,15 @@ Every platform compiles the same `lights/` and `app/` files. Tests are not count
 the apps contain no Objective-C, Swift, C, Java or Kotlin, only the shaders (328 lines) and, on Android, 159 lines of LLVM IR. The web version
 still uses upstream's JavaScript host and renderer, which are fetched at build time.
 
-The APK is built without Android's SDK, NDK, Gradle or a JDK. It is signed with an unaudited package, so use it for test installs only.
+## An APK without Android's tools
+
+`./run android --build-only` makes a signed, installable APK of about 670 KB with no Android SDK, NDK, Gradle or JDK:
+
+1. Blood and the system's LLVM compile the game to one arm64 object.
+2. `pack/` links it into the library Android loads, writes the manifest and the zip, and signs them. That is all Blood.
+
+The app calls no Java and brings its own fonts. The SDK is only needed for `adb` and the emulator. The signing code is an unaudited package, so
+use the APK for test installs only.
 
 [docs/details.md](docs/details.md) explains how it works, what was measured and which limits of Blood we met.
 
@@ -69,4 +80,5 @@ the Android SDK; see [what to install](docs/details.md#what-to-install).
 
 ## License
 
-[MIT](LICENSE). Blood and its platform hosts are downloaded at build time and keep their own licence.
+[MIT](LICENSE), except the Roboto fonts in `android/fonts/`, which are under the [Apache License 2.0](android/fonts/LICENSE.txt). Blood and its
+browser host are downloaded at build time and keep their own licence.
