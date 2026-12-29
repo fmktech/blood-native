@@ -12,8 +12,7 @@ runs on. Blood itself is pre-alpha; this repository is pinned to 0.0.25. It is n
 
 The same `lights/` and `app/` code on all three. Boards differ because each game starts at random. Click for the full-size video.
 
-**The video shows an earlier build.** It was made when the phone apps still used upstream's Objective-C and C hosts and renderers, and the
-APK was made with Android's SDK and NDK. The game is the same; what runs it on phones has since been replaced as described below.
+Recorded from these builds in an iOS 26.3 simulator, an Android 14 emulator and headless Chromium, with the taps sent by scripts.
 
 ## What is shared
 
