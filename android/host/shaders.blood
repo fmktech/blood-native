@@ -1,0 +1,110 @@
+/// The GLSL this host draws with. Positions are in dp until the vertex shaders place them on the
+/// surface; colours are linear and premultiplied until `COPY_FRAGMENT` encodes them.
+namespace blooddroid.shaders
+
+/// One `ui.engine.QuadInst` per instance, drawn 1.5 dp larger than its box to hold the soft edge.
+pub const BOX_VERTEX: std.ffi.CStr = c"#version 300 es
+layout(location = 0) in vec4 in_rect;
+layout(location = 1) in uvec2 in_meta;
+layout(location = 2) in vec4 in_radii;
+layout(location = 3) in vec4 in_border;
+layout(location = 4) in vec4 in_fill;
+layout(location = 5) in vec4 in_ink;
+uniform vec4 u_view;
+uniform float u_scale;
+out vec2 v_at;
+flat out vec2 v_half;
+flat out uint v_flags;
+flat out vec4 v_radii;
+flat out float v_border;
+flat out vec4 v_fill;
+flat out vec4 v_ink;
+void main() {
+    v_half = in_rect.zw * 0.5;
+    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
+    v_at = corner * (v_half + 1.5);
+    v_flags = in_meta.y;
+    v_radii = in_radii;
+    v_border = in_border.x;
+    v_fill = in_fill;
+    v_ink = in_ink;
+    vec2 ndc = ((in_rect.xy + v_half + v_at) * u_scale + u_view.xy) / u_view.zw * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+}
+"
+
+/// A box with round or squircle corners and a border inside its edge, as upstream's quad.frag
+/// shades them.
+pub const BOX_FRAGMENT: std.ffi.CStr = c"#version 300 es
+precision highp float;
+in vec2 v_at;
+flat in vec2 v_half;
+flat in uint v_flags;
+flat in vec4 v_radii;
+flat in float v_border;
+flat in vec4 v_fill;
+flat in vec4 v_ink;
+uniform float u_scale;
+out vec4 color;
+float coverage(float d) { return clamp(0.5 - d * u_scale, 0.0, 1.0); }
+void main() {
+    vec2 side = v_at.x > 0.0 ? v_radii.yz : v_radii.xw;
+    float least = min(v_half.x, v_half.y);
+    float r = min(max(v_at.y > 0.0 ? side.y : side.x, 0.0), least);
+    vec2 q = abs(v_at) - (v_half - r);
+    vec2 past = max(q, 0.0);
+    float outer = length(past);
+    if ((v_flags & 1u) != 0u && r > 1.5 && r < least * 0.95 && past.x > 0.0 && past.y > 0.0) {
+        float e = mix(2.7, 2.0, smoothstep(0.55, 0.95, r / least));
+        vec2 n = pow(past / r, vec2(e));
+        outer = pow(n.x + n.y, 1.0 / e) * r;
+    }
+    float d = outer + min(max(q.x, q.y), 0.0) - r;
+    bool square = max(max(v_radii.x, v_radii.y), max(v_radii.z, v_radii.w)) <= 0.01;
+    float inside = square ? float(all(lessThanEqual(abs(v_at), v_half))) : coverage(d);
+    vec4 edge = vec4(0.0);
+    if (v_border > 0.01) edge = v_ink * max(inside - coverage(d + v_border), 0.0);
+    color = edge + v_fill * max(inside - edge.a, 0.0);
+}
+"
+
+/// One line of text: `u_rect` is its place on the surface in whole pixels.
+pub const TEXT_VERTEX: std.ffi.CStr = c"#version 300 es
+uniform vec4 u_view;
+uniform vec4 u_rect;
+void main() {
+    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    vec2 ndc = (u_rect.xy + corner * u_rect.zw) / u_view.zw * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+}
+"
+
+/// The picture's one channel holds how much of each pixel the ink covers.
+pub const TEXT_FRAGMENT: std.ffi.CStr = c"#version 300 es
+precision highp float;
+uniform vec4 u_view;
+uniform vec4 u_rect;
+uniform vec4 u_ink;
+uniform sampler2D u_image;
+out vec4 color;
+void main() {
+    vec2 at = vec2(gl_FragCoord.x, u_view.w - gl_FragCoord.y) - u_rect.xy;
+    color = u_ink * texelFetch(u_image, ivec2(at), 0).r;
+}
+"
+
+/// One triangle that covers the surface.
+pub const COPY_VERTEX: std.ffi.CStr = c"#version 300 es
+void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }
+"
+
+/// The finished picture, encoded for a window that stores sRGB bytes.
+pub const COPY_FRAGMENT: std.ffi.CStr = c"#version 300 es
+precision highp float;
+uniform sampler2D u_image;
+out vec4 color;
+void main() {
+    vec3 c = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0).rgb;
+    color = vec4(mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308))), 1.0);
+}
+"

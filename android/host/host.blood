@@ -1,0 +1,403 @@
+/// The activity: Android's callbacks, one game on one window, and the `blood_ui_*` functions
+/// `ui` draws through. It replaces upstream's C host for an app that has only buttons: no keyboard,
+/// images, icons or screen reader support.
+///
+/// Who keeps what alive:
+/// - The activity's `instance` is the `std.hot` handle of its `Screen`, which `on_destroy` drops. A
+///   frame callback that Android runs later finds no screen and does nothing.
+/// - The screen owns the game session, the renderer and the fonts. The renderer lives from
+///   window created to window destroyed, so nothing is drawn on a lost surface.
+/// - Android owns the window and the input queue, and says when they end.
+///
+/// Everything runs on the activity's main thread. The screen is never borrowed across a call into
+/// the game, because the game calls back to measure and to draw.
+namespace blooddroid
+
+struct Screen {
+    session: u64
+    /// Where the game is saved.
+    save: str
+    /// Android's, as long as the activity.
+    assets: blooddroid.ndk.Assets
+    scale: f32
+    /// By `bloodandroid.frame.face_at`. Empty when they could not be read.
+    faces: Vec<bloodandroid.font.Face>
+    /// The part of the window the system bars leave free: left, top, right and bottom, in pixels.
+    /// Android sends it after the first layout.
+    free: Option<[i32; 4]> = .None
+    window: Option<blooddroid.ndk.Window> = .None
+    queue: Option<blooddroid.ndk.Queue> = .None
+    renderer: Option<blooddroid.draw.Renderer> = .None
+    /// Not known until the window is.
+    place: blooddroid.draw.Place
+    finger: bloodandroid.touch.Finger = .Away
+    /// A frame callback is due.
+    posted: bool = false
+    /// The game is handling an event. The `blood_ui_*` functions only work meanwhile.
+    in_flight: bool = false
+    /// The window was lost while drawing, so it has to be opened and drawn again.
+    lost: bool = false
+    /// Blood trapped inside an event. The session may be inconsistent, so it gets no more events.
+    failed: bool = false
+}
+
+const SAVE_NAME: str = "game.blt"
+/// `HostEvent` coordinates are sixteenths of a dp.
+const WIRE_SCALE: f32 = 16.0
+
+/// What `droid_run` is asked to do besides the `ON_` callbacks of `blooddroid.ndk`.
+const CREATE: u64 = 100
+const INPUT: u64 = 101
+const FRAME: u64 = 102
+
+/// This file's own C symbols: the callbacks, and the two functions that stop a trap.
+pub extern service Imps {
+    @c_symbol("droid_destroy") fn destroy() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>) -> ()>
+    @c_symbol("droid_content_rect") fn content_rect() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>, u64) -> ()>
+    @c_symbol("droid_window_created") fn window_created() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>, u64) -> ()>
+    @c_symbol("droid_window_changed") fn window_changed() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>, u64) -> ()>
+    @c_symbol("droid_window_destroyed") fn window_destroyed() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>, u64) -> ()>
+    @c_symbol("droid_queue_created") fn queue_created() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>, u64) -> ()>
+    @c_symbol("droid_queue_destroyed") fn queue_destroyed() -> std.ffi.CFn<fn(std.ffi.MutPtr<blooddroid.ndk.Activity>, u64) -> ()>
+    @c_symbol("droid_input") fn input() -> std.ffi.CFn<fn(i32, i32, u64) -> i32>
+    @c_symbol("droid_frame") fn frame() -> std.ffi.CFn<fn(i64, u64) -> ()>
+    fn run(what: u64, activity: Option<std.ffi.MutPtr<blooddroid.ndk.Activity>>, arg: u64) = "droid_run"
+    fn session_event(session: u64, screen: u64, kind: u32, a: i32, b: i32, now_ns: u64) -> u32 = "droid_session_event"
+    fn trap_code() -> i32 = "blood_last_trap_code"
+    fn trap_message() -> Option<str> = "blood_last_trap_msg"
+}
+
+bundle Droid = { blooddroid.gl.Egl, blooddroid.gl.Gl, blooddroid.ndk.Ndk, Imps }
+
+bundle Calls = { Imps, blooddroid.ndk.Ndk }
+
+/// Runs one callback. A trap in it returns here, and would otherwise pass in silence.
+fn call(what: u64, activity: Option<std.ffi.MutPtr<blooddroid.ndk.Activity>>, arg: u64) needs { Calls } {
+    Imps.run(what, activity, arg)
+    if Imps.trap_code() != 0 { blooddroid.ndk.fault("callback $what trapped: ${Imps.trap_message() ?? "unknown trap"}") }
+}
+
+@export("ANativeActivity_onCreate")
+pub fn on_create(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, saved: u64, saved_len: u64) { provide { Calls } { call(CREATE, .Some(activity), 0) } }
+@c_fn("droid_destroy")
+pub fn on_destroy(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>) { provide { Calls } { call(blooddroid.ndk.ON_DESTROY, .Some(activity), 0) } }
+@c_fn("droid_content_rect")
+pub fn on_content_rect(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, rect: u64) { provide { Calls } { call(blooddroid.ndk.ON_CONTENT_RECT, .Some(activity), rect) } }
+@c_fn("droid_window_created")
+pub fn on_window_created(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, window: u64) { provide { Calls } { call(blooddroid.ndk.ON_WINDOW_CREATED, .Some(activity), window) } }
+@c_fn("droid_window_changed")
+pub fn on_window_changed(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, window: u64) { provide { Calls } { call(blooddroid.ndk.ON_WINDOW_RESIZED, .Some(activity), window) } }
+@c_fn("droid_window_destroyed")
+pub fn on_window_destroyed(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, window: u64) { provide { Calls } { call(blooddroid.ndk.ON_WINDOW_DESTROYED, .Some(activity), window) } }
+@c_fn("droid_queue_created")
+pub fn on_queue_created(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, queue: u64) { provide { Calls } { call(blooddroid.ndk.ON_QUEUE_CREATED, .Some(activity), queue) } }
+@c_fn("droid_queue_destroyed")
+pub fn on_queue_destroyed(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>, queue: u64) { provide { Calls } { call(blooddroid.ndk.ON_QUEUE_DESTROYED, .Some(activity), queue) } }
+@c_fn("droid_frame")
+pub fn on_frame(at_ns: i64, screen: u64) { provide { Calls } { call(FRAME, .None, screen) } }
+/// Returns 1 to be called again.
+@c_fn("droid_input")
+pub fn on_input(fd: i32, events: i32, screen: u64) -> i32 {
+    provide { Calls } { call(INPUT, .None, screen) }
+    1
+}
+
+/// Does the work of every callback. It is called through the C ABI because that is where a trap
+/// stops.
+@c_fn("droid_run")
+pub fn run(what: u64, activity: Option<std.ffi.MutPtr<blooddroid.ndk.Activity>>, arg: u64) {
+    provide { std.Unsafe } { provide { Droid, std.sys.SystemFs, std.sys.Clock.Live } {
+        if what == INPUT {
+            read_input(arg)
+            return
+        }
+        if what == FRAME {
+            next_frame(arg)
+            return
+        }
+        let .Some(owner) = activity else { return }
+        if what == CREATE {
+            create(owner)
+            return
+        }
+        let a = owner.read()
+        let screen = a.instance
+        if what == blooddroid.ndk.ON_WINDOW_CREATED {
+            let window = blooddroid.ndk.Window.from_raw(arg)
+            update(screen) { mut s =>
+                s.window = .Some(window)
+                s.renderer = blooddroid.draw.open(window)
+            }
+            redraw(screen)
+        } else if what == blooddroid.ndk.ON_WINDOW_RESIZED {
+            redraw(screen)
+        } else if what == blooddroid.ndk.ON_CONTENT_RECT {
+            // An `ARect`, which only lives as long as this call.
+            let free = std.ffi.Ptr.from_raw<[i32; 4]>(arg).read()
+            update(screen) { mut s => s.free = .Some(free) }
+            redraw(screen)
+        } else if what == blooddroid.ndk.ON_WINDOW_DESTROYED {
+            close_window(screen)
+        } else if what == blooddroid.ndk.ON_QUEUE_CREATED {
+            let queue = blooddroid.ndk.Queue.from_raw(arg)
+            update(screen) { mut s => s.queue = .Some(queue) }
+            blooddroid.ndk.Ndk.queue_attach(queue, blooddroid.ndk.Ndk.looper(), blooddroid.ndk.POLL_CALLBACK, Imps.input(), screen)
+        } else if what == blooddroid.ndk.ON_QUEUE_DESTROYED {
+            update(screen) { mut s => s.queue = .None }
+            blooddroid.ndk.Ndk.queue_detach(blooddroid.ndk.Queue.from_raw(arg))
+        } else if what == blooddroid.ndk.ON_DESTROY {
+            destroy(screen)
+        }
+    } }
+}
+
+/// Changes the screen, if it still exists.
+fn update(screen: u64, change: |mut Screen| -> () from { change }) {
+    let _ = std.hot.try_with_box_mut<Screen, ()>(screen, { mut s => change(mut s) })
+}
+
+/// Registers the callbacks and restores the saved game.
+fn create(activity: std.ffi.MutPtr<blooddroid.ndk.Activity>) needs { std.Unsafe, Droid, std.sys.Fs } {
+    let a = activity.read()
+    let table = a.callbacks
+    table.write_at(blooddroid.ndk.ON_DESTROY, Imps.destroy().raw())
+    table.write_at(blooddroid.ndk.ON_WINDOW_CREATED, Imps.window_created().raw())
+    table.write_at(blooddroid.ndk.ON_WINDOW_RESIZED, Imps.window_changed().raw())
+    table.write_at(blooddroid.ndk.ON_WINDOW_REDRAW, Imps.window_changed().raw())
+    table.write_at(blooddroid.ndk.ON_WINDOW_DESTROYED, Imps.window_destroyed().raw())
+    table.write_at(blooddroid.ndk.ON_QUEUE_CREATED, Imps.queue_created().raw())
+    table.write_at(blooddroid.ndk.ON_QUEUE_DESTROYED, Imps.queue_destroyed().raw())
+    table.write_at(blooddroid.ndk.ON_CONTENT_RECT, Imps.content_rect().raw())
+    let save = "${std.text.from_utf8_lossy(blooddroid.ndk.c_bytes(a.internal_path))}/$SAVE_NAME"
+    a.instance = std.hot.box_new<Screen>(Screen {
+        session: bloodandroid.open(read_save(save))
+        save
+        assets: a.assets
+        scale: blooddroid.text.density(a.assets)
+        faces: blooddroid.text.faces(a.assets)
+        place: blooddroid.draw.Place { window_w: 0, window_h: 0, x: 0, y: 0, w: 0, h: 0, scale: 1.0 }
+    })
+    activity.write(move a)
+}
+
+/// The saved bytes, or none. The model rejects anything that is not a game.
+fn read_save(path: str) -> Vec<u8> needs { std.sys.Fs, blooddroid.ndk.Ndk } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] } } catch {
+        e => {
+            blooddroid.ndk.fault("cannot read the saved game: $e")
+            []
+        }
+    }
+}
+
+/// Replaces the saved game. `Fs.write` renames a finished file over it, so a kill in the middle
+/// leaves the old one.
+fn write_save(path: str, bytes: Vec<u8>) needs { std.sys.Fs, blooddroid.ndk.Ndk } {
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        e => {
+            // The last step flushes the folder. An emulator that translates arm64 refuses that, but
+            // the new file is in place by then.
+            if read_save(path) != bytes { blooddroid.ndk.fault("cannot save the game: $e") }
+        }
+    }
+}
+
+fn destroy(screen: u64) needs { std.Unsafe, Droid } {
+    let .Some(s) = std.hot.try_box_into_inner<Screen>(screen) else { return }
+    let Screen { session, renderer, .. } = s
+    if renderer is .Some(r) { blooddroid.draw.close(move r) }
+    let _ = bloodandroid.close(session)
+}
+
+/// Android takes the surface away afterwards, so nothing may draw on it any more.
+fn close_window(screen: u64) needs { std.Unsafe, Droid, std.sys.Fs, std.sys.Clock } {
+    // Ends a press the player can no longer finish.
+    move_finger(screen, bloodandroid.touch.CANCEL, 0.0, 0.0)
+    update(screen) { mut s =>
+        s.window = .None
+        if s.renderer.take() is .Some(r) { blooddroid.draw.close(move r) }
+    }
+}
+
+/// Takes the waiting input. Keys are handed back, so Android closes the activity on Back.
+fn read_input(screen: u64) needs { std.Unsafe, Droid, std.sys.Fs, std.sys.Clock } {
+    let queue = (std.hot.try_with_box_mut<Screen, Option<blooddroid.ndk.Queue>>(screen, { mut s => s.queue }) ?? .None) ?? return
+    loop {
+        let next: Option<blooddroid.ndk.Event> = .None
+        if blooddroid.ndk.Ndk.queue_next(queue, mut next) < 0 { break () }
+        let event = next ?? break ()
+        if blooddroid.ndk.Ndk.queue_pre_dispatch(queue, event) != 0 { continue }
+        let motion = blooddroid.ndk.Ndk.event_kind(event) == blooddroid.ndk.MOTION
+        if motion {
+            move_finger(screen, blooddroid.ndk.Ndk.motion_action(event), blooddroid.ndk.Ndk.motion_x(event, 0), blooddroid.ndk.Ndk.motion_y(event, 0))
+        }
+        blooddroid.ndk.Ndk.queue_finish(queue, event, if motion { 1 } else { 0 })
+    }
+}
+
+/// Draws the next frame of an animation, or opens a lost window again.
+fn next_frame(screen: u64) needs { std.Unsafe, Droid, std.sys.Fs, std.sys.Clock } {
+    let lost = std.hot.try_with_box_mut<Screen, bool>(screen, { mut s =>
+        s.posted = false
+        let lost = s.lost
+        if lost {
+            s.lost = false
+            if s.renderer.take() is .Some(r) { blooddroid.draw.close(move r) }
+            if s.window is .Some(w) { s.renderer = blooddroid.draw.open(w) }
+        }
+        lost
+    }) ?? return
+    if lost { redraw(screen) } else { send(screen, ui.engine.EV_TICK, 0.0, 0.0) }
+}
+
+fn move_finger(screen: u64, action: i32, x: f32, y: f32) needs { std.Unsafe, Droid, std.sys.Fs, std.sys.Clock } {
+    let steps = std.hot.try_with_box_mut<Screen, Vec<bloodandroid.touch.Step>>(screen, { mut s =>
+        s.finger.moved(action, (x - s.place.x.to_f32()) / s.scale, (y - s.place.y.to_f32()) / s.scale)
+    }) ?? return
+    for step in steps { send(screen, step.kind, step.a, step.b) }
+}
+
+/// Measures the window and has the game draw all of it.
+fn redraw(screen: u64) needs { std.Unsafe, Droid, std.sys.Fs, std.sys.Clock } {
+    let size = std.hot.try_with_box_mut<Screen, Option<(f32, f32)>>(screen, { mut s =>
+        let .Some(window) = s.window else { return .None }
+        let .Some(free) = s.free else { return .None }
+        let w = blooddroid.ndk.Ndk.window_width(window)
+        let h = blooddroid.ndk.Ndk.window_height(window)
+        s.scale = blooddroid.text.density(s.assets)
+        s.place = blooddroid.draw.Place {
+            window_w: w, window_h: h, x: free[0], y: free[1]
+            w: std.num.min<i32>(free[2], w) - free[0], h: std.num.min<i32>(free[3], h) - free[1], scale: s.scale
+        }
+        if s.place.w < 1 || s.place.h < 1 { return .None }
+        .Some((s.place.w.to_f32() / s.scale, s.place.h.to_f32() / s.scale))
+    }) ?? .None
+    if size is .Some((w, h)) { send(screen, ui.engine.EV_RESIZE, w, h) }
+}
+
+fn wire(dp: f32) -> i32 { (dp * WIRE_SCALE).round().to_i32() }
+
+/// Hands one event to the game, then does what it asks for: another frame, or a save.
+fn send(screen: u64, kind: u32, a: f32, b: f32) needs { std.Unsafe, Droid, std.sys.Fs, std.sys.Clock } {
+    let ready = std.hot.try_with_box_mut<Screen, Option<u64>>(screen, { mut s =>
+        if s.in_flight || s.failed || s.renderer is .None { return .None }
+        s.in_flight = true
+        .Some(s.session)
+    }) ?? .None
+    let session = ready ?? return
+    let requests = Imps.session_event(session, screen, kind, wire(a), wire(b), std.sys.Clock.now())
+    let failed = Imps.trap_code() != 0
+    if failed { blooddroid.ndk.fault("the game trapped and is stopped: ${Imps.trap_message() ?? "unknown trap"}") }
+    let post = std.hot.try_with_box_mut<Screen, bool>(screen, { mut s =>
+        s.in_flight = false
+        s.failed = failed
+        let post = !failed && !s.posted && (s.lost || (requests & ui.android.REQ_WANTS_FRAME) != 0)
+        if post { s.posted = true }
+        post
+    }) ?? false
+    if post { blooddroid.ndk.Ndk.post_frame(blooddroid.ndk.Ndk.choreographer(), Imps.frame(), screen) }
+    if !failed && (requests & ui.android.REQ_SNAPSHOT) != 0 { save_game(screen) }
+}
+
+fn save_game(screen: u64) needs { Droid, std.sys.Fs } {
+    let at = std.hot.try_with_box_mut<Screen, (u64, str)>(screen, { mut s => (s.session, s.save.clone()) }) ?? return
+    let bytes = Vec.filled<u8>(lights.SNAPSHOT_BYTES, 0)
+    if bloodandroid.snapshot(at.0, mut bytes) == lights.SNAPSHOT_BYTES { write_save(at.1, bytes) }
+}
+
+/// Runs the game for one event. It is a C function called through the C ABI because that is where a
+/// trap stops: this then returns 0, and `trap_code` tells `send` why.
+@c_fn("droid_session_event")
+pub fn session_event(session: u64, screen: u64, kind: u32, a: i32, b: i32, now_ns: u64) -> u32 {
+    provide { ui.WindowHost } {
+        // Whether the player turned animations off is a setting only Java can read.
+        bloodandroid.event(session, screen, ui.engine.HostEvent { kind, mods: 0, a, b, t_ns: now_ns }, false)
+    }
+}
+
+@export("blood_ui_measure_text")
+pub fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 {
+    let face = bloodandroid.frame.face_at(weight) ?? bloodandroid.frame.FACES
+    std.hot.try_with_box_mut<Screen, f32>(host, { mut s =>
+        if face >= s.faces.len() || family.len != 0 {
+            provide { blooddroid.ndk.Ndk } { blooddroid.ndk.fault_at(c"cannot measure text", c"a face or font family the host lacks") }
+            return 0.0
+        }
+        bloodandroid.font.width(s.faces[face], text, size_pt)
+    }) ?? 0.0
+}
+
+@export("blood_ui_font_metrics")
+pub fn font_metrics(host: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 {
+    if out.len < ui.FONT_METRICS_LEN { return 0 }
+    let at = bloodandroid.frame.face_at(face) ?? return 0
+    let found = std.hot.try_with_box_mut<Screen, Option<bloodandroid.frame.Metrics>>(host, { mut s =>
+        if at >= s.faces.len() { return .None }
+        .Some(bloodandroid.font.metrics(s.faces[at], size_pt))
+    }) ?? .None
+    let m = found ?? return 0
+    out[0] = m.ascent
+    out[1] = m.descent
+    out[2] = m.leading
+    out[3] = m.cap
+    ui.FONT_METRICS_LEN
+}
+
+@export("blood_ui_window_display")
+pub fn window_display(host: u64, mut out: [ui.DisplayMetrics]) -> u64 {
+    if out.len == 0 { return 0 }
+    let at = std.hot.try_with_box_mut<Screen, blooddroid.draw.Place>(host, { mut s => s.place }) ?? return 0
+    out[0] = ui.DisplayMetrics.zero()
+    out[0].frame = std.simd.f32x4.from_array([0.0, 0.0, at.w.to_f32() / at.scale, at.h.to_f32() / at.scale])
+    out[0].visible = out[0].frame
+    out[0].scale = at.scale
+    out[0].flags = ui.DISPLAY_IS_PRIMARY | ui.DISPLAY_TOP_LEFT_ORIGIN
+    1
+}
+
+/// Draws one frame. What the host cannot draw is logged, and the window turns magenta.
+@export("blood_ui_present_frame")
+pub fn present_frame(
+    host: u64,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    icons: [ui.engine.IconRun],
+    runs: [ui.engine.TextRun],
+    text: [u8],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+    flags: u64,
+    sidebar_w_milli: u64,
+) -> u64 {
+    provide { std.Unsafe } { provide { Droid } {
+        std.hot.try_with_box_mut<Screen, u64>(host, { mut s =>
+            let base = ui.Color.from_rgb(bloodlights.BACKGROUND, 1.0)
+            if s.faces.len() == 0 { return 0 }
+            // Taken out and put back: a pattern would copy it, and the copy's textures would be lost.
+            let .Some(r) = s.renderer.take() else { return 0 }
+            defer { s.renderer = .Some(move r) }
+            let refused = bloodandroid.frame.refuse(quads, runs, text.len, [
+                (tris.len, "triangles"), (icons.len, "icons"), (strokes.len, "strokes"), (images.len, "images"),
+                (flags, "frame flags"), (sidebar_w_milli, "a sidebar"),
+            ])
+            if refused is .Some(what) {
+                blooddroid.ndk.fault("cannot draw $what")
+                blooddroid.draw.alarm(r)
+                return 1
+            }
+            if !blooddroid.draw.frame(mut r, s.faces.view_of(), s.place, [base.r, base.g, base.b], quads, runs, text) { s.lost = true }
+            1
+        }) ?? {
+            // A trap while measuring text ends up here: it keeps the screen.
+            blooddroid.ndk.fault("the screen cannot be used any more")
+            0
+        }
+    } }
+}
+
+/// Does nothing, as in upstream's host: a screen reader finds no buttons in the window.
+@export("blood_ui_a11y_update")
+pub fn a11y_update(host: u64, nodes: [ui.engine.A11yNode], removed: [u64], text: [u8], focus_id: u64, focus_changed: u64) -> u64 { 0 }
+
+pub fn main() -> u8 { 0 }

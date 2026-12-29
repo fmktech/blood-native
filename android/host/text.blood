@@ -1,0 +1,43 @@
+/// The app's own fonts, and the density: what Android's asset manager knows.
+namespace blooddroid.text
+
+/// The files in the APK, in the order of `bloodandroid.frame.face_at`.
+const FILES: [std.ffi.CStr; 4] = [c"roboto-400.ttf", c"roboto-500.ttf", c"roboto-600.ttf", c"roboto-700.ttf"]
+/// `AASSET_MODE_BUFFER`.
+const BUFFER: i32 = 3
+/// `ACONFIGURATION_DENSITY_ANY`. Above it is only `ACONFIGURATION_DENSITY_NONE`.
+const DENSITY_ANY: i32 = 0xFFFE
+
+/// Every face, or none when one cannot be read.
+pub fn faces(assets: blooddroid.ndk.Assets) -> Vec<bloodandroid.font.Face> needs { blooddroid.ndk.Ndk } {
+    let out: Vec<bloodandroid.font.Face> = Vec.new()
+    for name in FILES {
+        let data = read(assets, name)
+        let .Some(face) = bloodandroid.font.open(move data) else {
+            blooddroid.ndk.fault_at(c"cannot read a font", name)
+            return []
+        }
+        out.push(move face)
+    }
+    out
+}
+
+/// The bytes of a file in the APK, or none when not all could be read.
+fn read(assets: blooddroid.ndk.Assets, name: std.ffi.CStr) -> Vec<u8> needs { blooddroid.ndk.Ndk } {
+    let file = blooddroid.ndk.Ndk.asset_open(assets, name, BUFFER) ?? return []
+    let len = blooddroid.ndk.Ndk.asset_len(file).to_u64()
+    let out = Vec.filled<u8>(len, 0)
+    let got = blooddroid.ndk.Ndk.asset_read(file, mut out, len)
+    blooddroid.ndk.Ndk.asset_close(file)
+    if got.to_i64() != len.to_i64() { return [] }
+    out
+}
+
+/// Pixels per dp.
+pub fn density(assets: blooddroid.ndk.Assets) -> f32 needs { blooddroid.ndk.Ndk } {
+    let config = blooddroid.ndk.Ndk.config_new()
+    blooddroid.ndk.Ndk.config_read(config, assets)
+    let dpi = blooddroid.ndk.Ndk.config_density(config)
+    blooddroid.ndk.Ndk.config_delete(config)
+    if dpi <= 0 || dpi >= DENSITY_ANY { 1.0 } else { dpi.to_f32() / 160.0 }
+}

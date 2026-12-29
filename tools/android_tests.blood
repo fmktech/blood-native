@@ -1,34 +1,51 @@
 /// Tests for the pure parts of the Android commands.
 namespace bloodtools.android_tests
 
-fn kit() -> bloodtools.android.Kit { bloodtools.android.Kit { sdk: "/sdk", java: "/jdk" } }
+fn kit() -> bloodtools.android.Kit { bloodtools.android.Kit { sdk: "/sdk" } }
 
 test "every adb call names its device" {
     let argv = bloodtools.android.adb(kit(), "emulator-5580", ["shell", "true"])
     assert argv == ["/sdk/platform-tools/adb", "-s", "emulator-5580", "shell", "true"]
 }
 
-test "packaging builds arm64, stores the library and signs last" {
-    let steps = bloodtools.android.package_steps("/r", "/b/blood", kit(), "/r/build/android/apk")
-    assert steps.len() == 5
-    assert steps[0].argv.contains("android-arm64") && steps[0].argv.contains("ANDROID_NDK_HOME=/sdk/ndk/${bloodtools.android.NDK}")
-    assert steps[2].cwd == "/r/build/android/apk/stage"
-    assert steps[2].argv[steps[2].argv.len() - 1] == "lib/arm64-v8a/libbloodlights.so"
-    assert steps[4].argv[0] == "/jdk/bin/java" && steps[4].argv[steps[4].argv.len() - 1] == "/r/build/android/apk/BloodLights.apk"
+test "the library is built for arm64 with the system's LLVM" {
+    let steps = bloodtools.android.object_steps("/r", "/b/blood", "/r/out")
+    assert steps[0].argv.contains("android-arm64") && steps[0].argv.contains("BLOOD_CC=/r/tools/cc/clang")
+    let last = steps[steps.len() - 1].argv.clone()
+    assert last.contains("-code-model=tiny") && last[last.len() - 1] == "/r/out/app.o"
+}
+
+test "the import list names libraries and their functions" {
+    let all = bloodtools.android.libraries("# note\nliba.so\n    one\n    two\n\nlibb.so\n    three\n")
+    assert all.len() == 2 && all[0].name == "liba.so" && all[1].names == ["three"]
+    assert all[0].names == ["one", "two"]
 }
 
 test "the manifest has no code and names the library" {
-    let text = bloodtools.android.manifest()
-    assert text.contains("android:hasCode=\"false\"")
-    assert text.contains("android:name=\"android.app.lib_name\" android:value=\"bloodlights\"")
-    assert text.contains("android:enableOnBackInvokedCallback=\"false\"")
+    let root = bloodtools.android.manifest()
+    assert root.attrs[2].name == "package" && root.attrs[2].value is .Text { text: "dev.local.bloodlights" }
+    let app = root.children[2]
+    assert app.attrs[2].name == "hasCode" && app.attrs[2].value is .Bool { value: false }
+    let library = app.children[0].children[0]
+    assert library.name == "meta-data" && library.attrs[1].value is .Text { text: "bloodlights" }
 }
 
 test "cells and New game are where the game draws them on a 1080x2400 phone" {
     // 411.4 x 914.3 dp: the board is 371.4 dp wide and starts 322 dp down.
-    assert bloodtools.android.cell_at(1080, 2400, 420, 0) == (141, 935)
-    assert bloodtools.android.cell_at(1080, 2400, 420, 12) == (540, 1333)
-    assert bloodtools.android.new_game_at(1080, 2400, 420).0 == 540
+    let whole = bloodtools.android.Area { left: 0, top: 0, right: 1080, bottom: 2400 }
+    assert bloodtools.android.cell_at(whole, 420, 0) == (141, 935)
+    assert bloodtools.android.cell_at(whole, 420, 12) == (540, 1333)
+    assert bloodtools.android.new_game_at(whole, 420).0 == 540
+    // Bars of 128 and 64 pixels move everything down by half their difference.
+    let between = bloodtools.android.Area { left: 0, top: 128, right: 1080, bottom: 2336 }
+    assert bloodtools.android.cell_at(between, 420, 0) == (141, 967)
+}
+
+test "the area between the system bars is read from dumpsys" {
+    let area = bloodtools.android.Area { left: 0, top: 128, right: 1080, bottom: 2337 }
+    assert bloodtools.android.area_in("x mAppBounds=Rect(0, 128 - 1080, 2337) mMaxBounds=Rect(0, 0 - 1080, 2400)") == .Some(area)
+    assert bloodtools.android.area_in("mAppBounds=null") == .None
+    assert bloodtools.android.area_in("mAppBounds=Rect(5, 0 - 5, 10)") == .None
 }
 
 test "a screenshot gives back the board it shows" {
@@ -36,6 +53,7 @@ test "a screenshot gives back the board it shows" {
     board.press(6)
     let width: u64 = 400
     let height: u64 = 800
+    let area = bloodtools.android.Area { left: 0, top: 0, right: width, bottom: height }
     let data = Vec.filled<u8>(16 + width * height * 4, 20)
     data[0] = 144
     data[1] = 1
@@ -46,11 +64,11 @@ test "a screenshot gives back the board it shows" {
     data[6] = 0
     data[7] = 0
     for cell in 0..lights.CELLS {
-        let at = bloodtools.android.cell_at(width, height, 160, cell)
+        let at = bloodtools.android.cell_at(area, 160, cell)
         if board.lit(cell) { data[16 + (at.1 * width + at.0) * 4] = 255 }
     }
     let shot = bloodtools.android.read_shot(move data)?
-    assert bloodtools.android.board_in(shot, 160) == board
+    assert bloodtools.android.board_in(shot, area, 160) == board
 }
 
 test "a truncated screenshot is refused" {

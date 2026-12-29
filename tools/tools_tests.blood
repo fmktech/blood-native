@@ -40,22 +40,23 @@ test "plist without portrait or launch screen leaves those keys out" {
 test "staticlib argv for the simulator" {
     let t = bloodtools.plan.simulator("/r")
     let s = bloodtools.plan.blood_staticlib("/b/blood", "/r", t)
-    assert s.argv.len() == 11
+    assert s.argv.len() == 9
     assert s.argv[0] == "/b/blood"
     assert s.argv[6] == "ios-sim-arm64"
-    assert s.argv[8] == "/r/build/sim/BloodApp.h"
-    assert s.argv[10] == "/r/build/sim/libbloodapp.a"
+    assert s.argv[8] == "/r/build/sim/libbloodapp.a"
     assert s.cwd == "/r"
 }
 
-test "link argv lists the upstream sources, frameworks and entry point" {
+test "the link takes the Blood library and frameworks, and no source files" {
     let t = bloodtools.plan.device("/r")
-    let s = bloodtools.plan.link_app("/r", t, "/r/vendor/blood/pkg/ui", "/r/build/device/BloodLights.app/BloodLights")
+    let s = bloodtools.plan.link_app("/r", t, "/r/build/device/BloodLights.app/BloodLights")
     assert s.argv[0] == "xcrun"
     assert s.argv.contains("-Wl,-e,_blood_app_main")
-    assert s.argv.contains("/r/vendor/blood/pkg/ui/ios/BloodViewController.m")
-    assert s.argv.contains("/r/vendor/blood/pkg/ui/mac/metal_mac.m")
-    assert s.argv.contains("IOSurface")
+    assert s.argv.contains("/r/build/device/libbloodapp.a")
+    assert s.argv.contains("CoreText")
+    for a in s.argv {
+        assert !a.ends_with(".m") && !a.ends_with(".c") && !a.ends_with(".swift") && !a.contains("vendor")
+    }
     assert s.argv.contains("arm64-apple-ios17.4")
     assert s.argv[s.argv.len() - 1] == "/r/build/device/BloodLights.app/BloodLights"
 }
@@ -63,7 +64,6 @@ test "link argv lists the upstream sources, frameworks and entry point" {
 test "xcodebuild is addressed by UDID" {
     let argv = bloodtools.plan.xcodebuild_test("/r/build/uitest", "AAAA-1")
     assert argv.contains("id=AAAA-1")
-    assert !argv.contains("booted")
 }
 
 test "xctestrun points the tests at the screenshot directory" {

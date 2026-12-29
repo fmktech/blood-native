@@ -1,0 +1,200 @@
+/// The game's text, ready for the GPU: which bitmap each run needs and where it goes.
+///
+/// `bloodtext` shapes and draws a line on the CPU; this file caches what it returns. Extents are kept by
+/// text, size and face, and bitmaps, as Metal textures, also by scale and by the pen's fraction of a pixel.
+/// Each cache holds `CACHED` entries and then replaces the one unused for longest, but never one the current
+/// frame uses. So a frame's textures live until the frame is encoded, and from then on its command buffer
+/// retains them: releasing a texture here never takes it from the GPU.
+///
+/// CoreText autoreleases, so call this file inside an autorelease pool.
+namespace bloodhost.letters
+
+/// `Stamp` in `bloodhost.shaders`: one line of text.
+@derive(Copy)
+@repr(C) pub struct Stamp {
+    /// The bitmap's place, in pixels.
+    pixels: simd<f32, 4>
+    /// The run's own rectangle, in points, which clips it.
+    clip: simd<f32, 4>
+    /// Linear, alpha premultiplied.
+    ink: simd<f16, 4>
+    /// 1 on a light backdrop, 2 on a dark one, 0 when unknown.
+    backdrop: u32
+    unused: u32
+}
+
+/// What to do with one run.
+pub enum Setting {
+    /// Nothing to draw: no text, no size, no ink, or no room, where upstream draws nothing either.
+    Blank
+    /// Draw `stamp` with `texture`, which is borrowed until the next frame begins.
+    Print { texture: bloodhost.uikit.Obj, stamp: Stamp }
+    /// This app cannot draw the run, because of `why`.
+    Refused { why: str }
+}
+
+priv struct KnownExtent { text: Vec<u8>, size: u32, face: u32, extent: bloodtext.Extent, used: u64 }
+
+priv struct Print {
+    text: Vec<u8>
+    size: u32
+    face: u32
+    scale: f32
+    frac: f32
+    left: i32
+    top: i32
+    width: u32
+    height: u32
+    /// `.None` for text without ink, such as a space.
+    texture: Option<bloodhost.uikit.Obj>
+    used: u64
+}
+
+pub struct Letters {
+    fonts: bloodtext.Fonts
+    extents: Vec<KnownExtent>
+    prints: Vec<Print>
+    /// Counts frames, to tell which entries are in use.
+    frame: u64
+}
+
+const CACHED: u64 = 48
+/// `MTLPixelFormatR8Unorm`.
+const R8: u64 = 10
+/// `TextRun.align`: drawn above everything else.
+const OVERLAY: u8 = 128
+/// Upstream draws nothing in a box this narrow or low, in points.
+const NO_ROOM: f32 = 1.0
+
+pub fn open() -> Letters { Letters { fonts: bloodtext.open(), extents: [], prints: [], frame: 0 } }
+
+pub fn close(move l: Letters) needs { bloodhost.uikit.Kit, bloodtext.Core } {
+    for p in l.prints {
+        if p.texture is .Some(t) { bloodhost.uikit.Kit.release(t) }
+    }
+    bloodtext.close(move l.fonts)
+}
+
+/// Call before the first `set` of a frame. Textures from earlier frames may now be released.
+pub fn begin_frame(mut l: Letters) { l.frame += 1 }
+
+/// Finds or makes the bitmap for `run`, whose bytes are in `text`.
+pub fn set(mut l: Letters, device: bloodhost.uikit.Obj, run: ui.engine.TextRun, text: [u8], scale: f32) -> Setting needs { bloodhost.metal.Gpu, bloodhost.uikit.Kit, bloodtext.Core, std.Unsafe } {
+    let rect = run.rect.to_array()
+    if run.size_milli == 0 || run.byte_len == 0 || run.rgba[3] == 0 { return .Blank }
+    if !(rect[2] > NO_ROOM) || !(rect[3] > NO_ROOM) { return .Blank }
+    if unsupported(run) is .Some(why) { return .Refused { why } }
+    let start = run.byte_off.to_u64()
+    let end = start + run.byte_len.to_u64()
+    if end > text.len { return .Refused { why: "text out of range" } }
+    let words = text[start..end]
+    let size = run.size_milli.to_u32()
+    let face = run.face.to_u32()
+    let .Some(extent) = extent_of(mut l, words, size, face) else { return .Refused { why: "text in colour glyphs or in face $face" } }
+    let .Some(pen) = bloodtext.place(extent, rect, size, run.align.to_u32(), words.len, scale) else {
+        return .Refused { why: "text that wraps, does not fit or is far off the screen" }
+    }
+    let .Some(at) = print_of(mut l, device, words, size, face, scale, pen.frac) else { return .Refused { why: "text too large for a texture" } }
+    let print = l.prints[at]
+    let .Some(texture) = print.texture else { return .Blank }
+    .Print {
+        texture
+        stamp: Stamp {
+            pixels: std.simd.f32x4.from_array([
+                (pen.x + print.left).to_f32(), (pen.y + print.top).to_f32(), print.width.to_f32(), print.height.to_f32(),
+            ])
+            clip: run.rect
+            ink: ink(run.rgba)
+            backdrop: if (run.align & ui.engine.RUN_ON_LIGHT) != 0 { 1 } else if (run.align & ui.engine.RUN_ON_DARK) != 0 { 2 } else { 0 }
+            unused: 0
+        }
+    }
+}
+
+/// What `run` asks for that the game never does, and this app cannot draw.
+priv fn unsupported(run: ui.engine.TextRun) -> Option<str> {
+    if (run.align & OVERLAY) != 0 { return .Some("overlay text") }
+    if (run.align & (ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX)) != 0 { return .Some("text with an indexed clip or a draw band") }
+    for c in run.clip.to_array() {
+        if c != 0.0 { return .Some("clipped text") }
+    }
+    // `loose` alone is ignored. `ui.ios` sets it to 1 on a run whose place changed since the last frame of an
+    // animation, such as when the view changes size. Upstream then skips rounding the glyphs to pixels; this
+    // app draws the run at rest, which is less than a pixel away.
+    let shift = run.shift.to_array()
+    if shift[0] != 0.0 || shift[1] != 0.0 { return .Some("moving text") }
+    if run.fade_y != 0.0 { return .Some("fading text") }
+    .None
+}
+
+/// sRGB bytes as linear, premultiplied colour.
+priv fn ink(rgba: [u8; 4]) -> simd<f16, 4> {
+    let a = rgba[3].to_f32() / 255.0
+    let c = ui.Color.srgb(rgba[0], rgba[1], rgba[2], a)
+    std.simd.f16x4.from_array([(c.r * a).to_f16(), (c.g * a).to_f16(), (c.b * a).to_f16(), a.to_f16()])
+}
+
+priv fn extent_of(mut l: Letters, text: [u8], size: u32, face: u32) -> Option<bloodtext.Extent> needs { bloodtext.Core, std.Unsafe } {
+    for i in 0..l.extents.len() {
+        if l.extents[i].size == size && l.extents[i].face == face && l.extents[i].text.view_of() == text {
+            l.extents[i].used = l.frame
+            return .Some(l.extents[i].extent)
+        }
+    }
+    let .Some(extent) = bloodtext.extent(mut l.fonts, text, size, face) else { return .None }
+    let made = KnownExtent { text: text.to_vec(), size, face, extent, used: l.frame }
+    let oldest: u64 = 0
+    for i in 0..l.extents.len() {
+        if l.extents[i].used < l.extents[oldest].used { oldest = i }
+    }
+    if l.extents.len() < CACHED || l.extents[oldest].used == l.frame {
+        l.extents.push(move made)
+    } else {
+        l.extents[oldest] = move made
+    }
+    .Some(extent)
+}
+
+/// The index in `prints` of the bitmap, which is made if needed. `.None` when it cannot be.
+priv fn print_of(mut l: Letters, device: bloodhost.uikit.Obj, text: [u8], size: u32, face: u32, scale: f32, frac: f32) -> Option<u64> needs { bloodhost.metal.Gpu, bloodhost.uikit.Kit, bloodtext.Core, std.Unsafe } {
+    for i in 0..l.prints.len() {
+        if is_print(l.prints[i], text, size, face, scale, frac) {
+            l.prints[i].used = l.frame
+            return .Some(i)
+        }
+    }
+    let .Some(line) = bloodtext.raster(mut l.fonts, text, size, face, scale, frac) else { return .None }
+    let texture = upload(device, line)
+    if texture is .None && line.width > 0 { return .None }
+    let made = Print {
+        text: text.to_vec(), size, face, scale, frac
+        left: line.left, top: line.top, width: line.width, height: line.height
+        texture, used: l.frame
+    }
+    let oldest: u64 = 0
+    for i in 0..l.prints.len() {
+        if l.prints[i].used < l.prints[oldest].used { oldest = i }
+    }
+    if l.prints.len() < CACHED || l.prints[oldest].used == l.frame {
+        l.prints.push(move made)
+        return .Some(l.prints.len() - 1)
+    }
+    if l.prints[oldest].texture is .Some(t) { bloodhost.uikit.Kit.release(t) }
+    l.prints[oldest] = move made
+    .Some(oldest)
+}
+
+priv fn is_print(p: Print, text: [u8], size: u32, face: u32, scale: f32, frac: f32) -> bool {
+    p.size == size && p.face == face && p.scale == scale && p.frac == frac && p.text.view_of() == text
+}
+
+/// An owned texture of the line's coverage, or `.None` when it has no pixels or there is no memory.
+priv fn upload(device: bloodhost.uikit.Obj, line: bloodtext.Line) -> Option<bloodhost.uikit.Obj> needs { bloodhost.metal.Gpu } {
+    if line.width == 0 || line.height == 0 { return .None }
+    let w = line.width.to_u64()
+    let h = line.height.to_u64()
+    let descriptor = bloodhost.metal.Gpu.texture_descriptor(bloodhost.metal.Gpu.texture_class(), R8, w, h, false)
+    let .Some(texture) = bloodhost.metal.Gpu.new_texture(device, descriptor) else { return .None }
+    bloodhost.metal.Gpu.replace_region(texture, bloodhost.metal.Region { x: 0, y: 0, z: 0, w, h, d: 1 }, 0, line.coverage.view_of(), w)
+    .Some(texture)
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Merges the LLVM bitcode Blood wants linked into one file; tools/android.blood does the rest.
+# The NDK's start files, which clang names but nobody has, are left out.
+n=$#
+while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    n=$((n - 1))
+    case $a in
+        -o) out=$1; shift; n=$((n - 1)) ;;
+        crtbegin_so.o | crtend_so.o) ;;
+        *.o) set -- "$@" "$a" ;;
+    esac
+done
+exec llvm-link -o "$out" "$@"

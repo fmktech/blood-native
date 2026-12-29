@@ -1,0 +1,525 @@
+/// Single lines of text, shaped and measured with CoreText and rasterised with CoreGraphics.
+///
+/// Follows upstream's `metal_mac.m`: `copy_font`, `ui_metal_measure_text`, `ui_metal_font_metrics`,
+/// `emit_ct_line_glyphs`, `atlas_lookup_or_raster` and `single_line_origin`. `extent` measures a line, `place`
+/// finds its pen in a box, and `raster` draws it for that pen.
+///
+/// Faces are upstream's `FACE_*` slots. 0 to 3 are the system font in regular, medium, semibold and bold,
+/// and 5 is light. 4 (monospaced) and 6 (tabular figures) are not implemented: every function answers
+/// `.None`, or a width of 0, because the regular face would have the wrong widths. Any other slot is an
+/// unbound one, which upstream draws in regular.
+///
+/// Ownership: `make_*` and `Core.new_*` return an owned reference, and the caller releases it once, by
+/// `defer`. CoreText also autoreleases objects of its own, so call this file inside an autorelease pool, as
+/// a frame is. The fonts in `Fonts` are owned by it. Every other reference is borrowed from its container.
+namespace bloodtext
+
+/// A CoreFoundation, CoreText or CoreGraphics object. Copying it does not retain.
+@derive(Copy)
+@repr(transparent) pub struct Ref { priv raw: u64 }
+
+/// `CGPoint`.
+@derive(Copy)
+@repr(C) pub struct Point { x: f64, y: f64 }
+
+/// `CGRect`, flattened.
+@derive(Copy)
+@repr(C) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+/// `CFRange`.
+@derive(Copy)
+@repr(C) pub struct Range { from: i64, count: i64 }
+
+/// The CoreFoundation, CoreText and CoreGraphics calls this file makes. Null results are `.None`.
+pub extern service Core {
+    fn release(object: Ref) = "CFRelease"
+    fn new_number(allocator: Option<Ref>, kind: i64, @ptr value: [f64]) -> Option<Ref> = "CFNumberCreate"
+    fn new_string(allocator: Option<Ref>, bytes: [u8], encoding: u32, external: bool) -> Option<Ref> = "CFStringCreateWithBytes"
+    fn new_dictionary(allocator: Option<Ref>, @ptr keys: [Ref], @ptr values: [Ref], count: i64, key_calls: std.ffi.Ptr<u8>, value_calls: std.ffi.Ptr<u8>) -> Option<Ref> = "CFDictionaryCreate"
+    fn new_attributed(allocator: Option<Ref>, string: Ref, attributes: Ref) -> Option<Ref> = "CFAttributedStringCreate"
+    fn dictionary_value(dictionary: Ref, key: Ref) -> Option<Ref> = "CFDictionaryGetValue"
+    fn array_count(array: Ref) -> i64 = "CFArrayGetCount"
+    fn array_at(array: Ref, index: i64) -> Ref = "CFArrayGetValueAtIndex"
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn key_callbacks() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn value_callbacks() -> std.ffi.Ptr<u8>
+
+    @c_symbol("kCTFontAttributeName") fn font_key() -> std.ffi.Ptr<Ref>
+    @c_symbol("kCTFontWeightTrait") fn weight_key() -> std.ffi.Ptr<Ref>
+    @c_symbol("kCTFontTraitsAttribute") fn traits_key() -> std.ffi.Ptr<Ref>
+    @c_symbol("kCTFontOpticalSizeAttribute") fn optical_size_key() -> std.ffi.Ptr<Ref>
+    fn new_ui_font(kind: u32, size: f64, language: Option<Ref>) -> Option<Ref> = "CTFontCreateUIFontForLanguage"
+    fn new_font_copy(font: Ref, size: f64, matrix: Option<std.ffi.Ptr<u8>>, descriptor: Ref) -> Option<Ref> = "CTFontCreateCopyWithAttributes"
+    fn new_font(descriptor: Ref, size: f64, matrix: Option<std.ffi.Ptr<u8>>) -> Option<Ref> = "CTFontCreateWithFontDescriptor"
+    fn new_descriptor(attributes: Ref) -> Option<Ref> = "CTFontDescriptorCreateWithAttributes"
+    fn new_font_descriptor(font: Ref) -> Option<Ref> = "CTFontCopyFontDescriptor"
+    fn new_descriptor_copy(descriptor: Ref, attributes: Ref) -> Option<Ref> = "CTFontDescriptorCreateCopyWithAttributes"
+    fn ascent(font: Ref) -> f64 = "CTFontGetAscent"
+    fn descent(font: Ref) -> f64 = "CTFontGetDescent"
+    fn leading(font: Ref) -> f64 = "CTFontGetLeading"
+    fn cap_height(font: Ref) -> f64 = "CTFontGetCapHeight"
+    fn font_size(font: Ref) -> f64 = "CTFontGetSize"
+    fn font_traits(font: Ref) -> u32 = "CTFontGetSymbolicTraits"
+    fn glyph_bounds(font: Ref, orientation: u32, @ptr glyphs: [u16], each: Option<std.ffi.MutPtr<u8>>, count: i64) -> Rect = "CTFontGetBoundingRectsForGlyphs"
+    fn draw_glyphs(font: Ref, @ptr glyphs: [u16], @ptr at: [Point], count: u64, context: Ref) = "CTFontDrawGlyphs"
+
+    fn new_line(string: Ref) -> Option<Ref> = "CTLineCreateWithAttributedString"
+    fn line_width(line: Ref, ascent: Option<std.ffi.MutPtr<f64>>, descent: Option<std.ffi.MutPtr<f64>>, leading: Option<std.ffi.MutPtr<f64>>) -> f64 = "CTLineGetTypographicBounds"
+    fn line_bounds(line: Ref, options: u64) -> Rect = "CTLineGetBoundsWithOptions"
+    fn line_runs(line: Ref) -> Option<Ref> = "CTLineGetGlyphRuns"
+    fn run_count(run: Ref) -> i64 = "CTRunGetGlyphCount"
+    fn run_attributes(run: Ref) -> Ref = "CTRunGetAttributes"
+    fn run_glyphs(run: Ref, move range: Range, @ptr mut out: [u16]) = "CTRunGetGlyphs"
+    fn run_positions(run: Ref, move range: Range, @ptr mut out: [Point]) = "CTRunGetPositions"
+
+    fn new_gray() -> Option<Ref> = "CGColorSpaceCreateDeviceGray"
+    fn release_space(space: Ref) = "CGColorSpaceRelease"
+    fn new_bitmap(data: Option<std.ffi.MutPtr<u8>>, width: u64, height: u64, bits: u64, row_bytes: u64, space: Ref, info: u32) -> Option<Ref> = "CGBitmapContextCreate"
+    fn release_context(context: Ref) = "CGContextRelease"
+    fn bitmap_data(context: Ref) -> Option<std.ffi.MutPtr<u8>> = "CGBitmapContextGetData"
+    fn bitmap_row_bytes(context: Ref) -> u64 = "CGBitmapContextGetBytesPerRow"
+    fn clear(context: Ref, move area: Rect) = "CGContextClearRect"
+    fn save(context: Ref) = "CGContextSaveGState"
+    fn restore(context: Ref) = "CGContextRestoreGState"
+    fn translate(context: Ref, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(context: Ref, x: f64, y: f64) = "CGContextScaleCTM"
+    fn allow_antialiasing(context: Ref, on: bool) = "CGContextSetAllowsAntialiasing"
+    fn set_antialiasing(context: Ref, on: bool) = "CGContextSetShouldAntialias"
+    fn allow_smoothing(context: Ref, on: bool) = "CGContextSetAllowsFontSmoothing"
+    fn allow_subpixels(context: Ref, on: bool) = "CGContextSetAllowsFontSubpixelPositioning"
+    fn set_subpixels(context: Ref, on: bool) = "CGContextSetShouldSubpixelPositionFonts"
+    fn set_gray(context: Ref, gray: f64, alpha: f64) = "CGContextSetGrayFillColor"
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.MutPtr<u8>, bytes: u64) -> u64 = "memcpy"
+}
+
+/// `kCTFontUIFontSystem`.
+const SYSTEM_FONT: u32 = 2
+/// `kCFNumberCGFloatType`.
+const CGFLOAT: i64 = 16
+/// `kCFStringEncodingUTF8`.
+const UTF8: u32 = 0x08000100
+/// `kCTFontOrientationHorizontal`.
+const HORIZONTAL: u32 = 1
+/// `kCTFontColorGlyphsTrait`.
+const COLOR_GLYPHS: u32 = 0x2000
+/// `kCTLineBoundsUseGlyphPathBounds`.
+const GLYPH_PATHS: u64 = 8
+
+const FACE_MONO: u32 = 4
+const FACE_LIGHT: u32 = 5
+const FACE_TABULAR_MONO: u32 = 6
+
+/// Fonts kept before the oldest is released.
+const MAX_FONTS: u64 = 64
+/// `measure` answers 0 for more text, as upstream does.
+const MAX_MEASURED_BYTES: u64 = 1048576
+/// `extent` and `raster` answer `.None` for more text, before CoreText sees it.
+const MAX_LINE_BYTES: u64 = 16384
+/// Above this many pixels, glyphs sit on whole pixels instead of quarter ones.
+const WHOLE_PIXEL_SIZE: f64 = 128.0
+/// The largest bitmap `raster` makes. Metal allows textures at least this wide on every iPhone.
+const MAX_WIDTH: i32 = 8192
+const MAX_HEIGHT: i32 = 2048
+/// `place` answers `.None` for a pen further than this many pixels from the origin, so that callers can add
+/// a `Line`'s offsets to it.
+const MAX_PEN: f64 = 1000000.0
+/// Glyph coordinates, in pixels, stay within this, so `i32` arithmetic on them cannot overflow.
+const MAX_COORDINATE: f64 = 32767.0
+
+/// `TextRun.align` bits: the alignment, and centring on the cap height.
+const ALIGN_MASK: u32 = 3
+const ALIGN_CENTER: u32 = 1
+const ALIGN_END: u32 = 2
+const TRIM_CAP: u32 = 4
+/// A run taller than this many font sizes wraps, unless it is cap-trimmed.
+const WRAP_RATIO: f32 = 2.2
+/// The longest text that is centred on its ink instead of its advance.
+const MAX_OPTICAL_BYTES: u64 = 16
+
+@derive(Copy)
+priv struct CachedFont { size_milli: u32, face: u32, font: Ref }
+
+/// Cached fonts, by size and face. The owner calls `close` once.
+pub struct Fonts {
+    priv items: Vec<CachedFont>
+    /// The entry a full cache replaces next: the oldest.
+    priv next: u64
+}
+
+/// A font's vertical measures, in points.
+@derive(Copy)
+pub struct Metrics { ascent: f32, descent: f32, leading: f32, cap_height: f32 }
+
+/// A line's measurements, in points: all that `place` needs.
+@derive(Copy)
+pub struct Extent {
+    advance: f32
+    /// Glyph path bounds, for optical centring.
+    ink_x: f32
+    ink_w: f32
+    ascent: f32
+    descent: f32
+    cap: f32
+}
+
+/// Where a line's pen starts: a whole pixel, plus the fraction of a pixel in x, from 0 to 1, that decides
+/// each glyph's rounding.
+///
+/// There is no fraction in y. It would matter only for glyphs CoreText moves off the baseline, such as stacked
+/// accents: those can be one pixel too high or too low.
+@derive(Copy, Eq)
+pub struct Pen { x: i32, y: i32, frac: f32 }
+
+/// A line as 8-bit coverage, top row first, with no padding between rows. Text without ink, such as a
+/// space, has a `width` and `height` of 0.
+pub struct Line {
+    width: u32
+    height: u32
+    /// The bitmap's top-left from the pen's pixel, y down.
+    left: i32
+    top: i32
+    coverage: Vec<u8>
+}
+
+/// One glyph's bitmap cell: pixels from the pen's pixel, y down.
+@derive(Copy)
+priv struct Cell {
+    font: Ref
+    glyph: u16
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+    /// Where the glyph's origin is drawn, from the cell's left and bottom edges.
+    origin_x: f64
+    origin_y: f64
+}
+
+/// Reserves the whole cache: upstream's layout calls `measure` and `metrics` where a Blood heap
+/// allocation traps, so neither may allocate.
+pub fn open() -> Fonts { Fonts { items: Vec.with_capacity<CachedFont>(MAX_FONTS), next: 0 } }
+
+/// Releases every cached font.
+pub fn close(move f: Fonts) needs { Core } {
+    for item in f.items { Core.release(item.font) }
+}
+
+/// In points; `.None` for a size that is not positive and finite.
+pub fn metrics(mut f: Fonts, size_pt: f32, face: u32) -> Option<Metrics> needs { Core, std.Unsafe } {
+    let .Some(font) = cached_font(mut f, quantise(size_pt), face) else { return .None }
+    .Some(Metrics {
+        ascent: Core.ascent(font).to_f32()
+        descent: Core.descent(font).to_f32()
+        leading: Core.leading(font).to_f32()
+        cap_height: Core.cap_height(font).to_f32()
+    })
+}
+
+/// Advance width in points; 0 for empty or invalid text.
+pub fn measure(mut f: Fonts, text: [u8], size_pt: f32, face: u32) -> f32 needs { Core, std.Unsafe } {
+    if text.len() > MAX_MEASURED_BYTES { return 0.0 }
+    let .Some(font) = cached_font(mut f, quantise(size_pt), face) else { return 0.0 }
+    let .Some(line) = make_line(font, text) else { return 0.0 }
+    defer Core.release(line)
+    let width = Core.line_width(line, .None, .None, .None)
+    if width > 0.0 { width.to_f32() } else { 0.0 }
+}
+
+/// `.None` when CoreText fails or the text needs more than coverage (colour glyphs).
+pub fn extent(mut f: Fonts, text: [u8], size_milli: u32, face: u32) -> Option<Extent> needs { Core, std.Unsafe } {
+    if text.len() > MAX_LINE_BYTES { return .None }
+    let .Some(font) = cached_font(mut f, size_milli, face) else { return .None }
+    let .Some(line) = make_line(font, text) else { return .None }
+    defer Core.release(line)
+    if needs_colour(line) { return .None }
+    let ink = Core.line_bounds(line, GLYPH_PATHS)
+    .Some(Extent {
+        advance: Core.line_width(line, .None, .None, .None).to_f32()
+        ink_x: ink.x.to_f32()
+        ink_w: ink.w.to_f32()
+        ascent: Core.ascent(font).to_f32()
+        descent: Core.descent(font).to_f32()
+        cap: Core.cap_height(font).to_f32()
+    })
+}
+
+/// The line drawn for a pen `frac` of a pixel right of a whole pixel. `.None` when `extent` is, when `frac` is
+/// not from 0 to 1, or when the bitmap would exceed `MAX_WIDTH` by `MAX_HEIGHT`.
+pub fn raster(mut f: Fonts, text: [u8], size_milli: u32, face: u32, scale: f32, frac: f32) -> Option<Line> needs { Core, std.Unsafe } {
+    if text.len() > MAX_LINE_BYTES || !(scale > 0.0) || !std.f32.is_finite(scale) { return .None }
+    if !(frac >= 0.0 && frac <= 1.0) { return .None }
+    let .Some(font) = cached_font(mut f, size_milli, face) else { return .None }
+    let .Some(line) = make_line(font, text) else { return .None }
+    defer Core.release(line)
+    if needs_colour(line) { return .None }
+    let .Some(cells) = glyph_cells(line, scale, frac) else { return .None }
+
+    let left: i32 = 0
+    let top: i32 = 0
+    let right: i32 = 0
+    let bottom: i32 = 0
+    for i in 0..cells.len() {
+        let c = cells[i]
+        left = if i == 0 { c.left } else { std.num.min<i32>(left, c.left) }
+        top = if i == 0 { c.top } else { std.num.min<i32>(top, c.top) }
+        right = if i == 0 { c.right } else { std.num.max<i32>(right, c.right) }
+        bottom = if i == 0 { c.bottom } else { std.num.max<i32>(bottom, c.bottom) }
+    }
+    let width = right - left
+    let height = bottom - top
+    if width > MAX_WIDTH || height > MAX_HEIGHT { return .None }
+    let .Some(coverage) = draw(cells, left, bottom, width, height, scale.to_f64()) else { return .None }
+
+    .Some(Line { width: width.to_u32(), height: height.to_u32(), left, top, coverage: move coverage })
+}
+
+/// Where the line's pen starts in `rect` (points), or `.None` when upstream would wrap, truncate or skip the
+/// run, or when the pen is not finite or is more than 1,000,000 pixels from the origin in x or y. `align`
+/// holds the bits of `TextRun.align`.
+pub fn place(e: Extent, rect: [f32; 4], size_milli: u32, align: u32, text_len: u64, scale: f32) -> Option<Pen> {
+    for v in rect {
+        if !std.f32.is_finite(v) { return .None }
+    }
+    let x = rect[0]
+    let y = rect[1]
+    let w = rect[2]
+    let h = rect[3]
+    if w <= 1.0 || h <= 1.0 || !(scale > 0.0) || !std.f32.is_finite(scale) { return .None }
+    let trimmed = (align & TRIM_CAP) != 0
+    if !trimmed && h > size_milli.to_f32() / 16.0 * WRAP_RATIO { return .None }
+    let room = w.to_f64()
+    let advance = e.advance.to_f64()
+    if advance > room + 1.0 && w > 20.0 { return .None }
+
+    let side = align & ALIGN_MASK
+    let pen_x = x
+    if advance < room {
+        if side == ALIGN_CENTER {
+            let ink = e.ink_w.to_f64()
+            pen_x = if trimmed && text_len <= MAX_OPTICAL_BYTES && ink > 0.0 && ink < room {
+                x + ((room - ink) * 0.5 - e.ink_x.to_f64()).to_f32()
+            } else {
+                x + ((room - advance) * 0.5).to_f32()
+            }
+        } else if side == ALIGN_END {
+            pen_x = x + (room - advance).to_f32()
+        }
+    }
+    let baseline = if trimmed && e.cap > 0.0 {
+        y + (h + e.cap) * 0.5
+    } else {
+        y + (h + e.ascent - e.descent) * 0.5
+    }
+    // In f64 the product is exact, and so is the fraction in f32: `raster` loses nothing of `pen_x`.
+    let pixels = pen_x.to_f64() * scale.to_f64()
+    let whole = std.f64.floor(pixels)
+    let line = std.f32.round(baseline * scale)
+    // Written so that NaN fails too.
+    if !(std.f64.abs(whole) <= MAX_PEN) || !(std.f64.abs(line.to_f64()) <= MAX_PEN) { return .None }
+    .Some(Pen { x: whole.to_i32(), y: line.to_i32(), frac: (pixels - whole).to_f32() })
+}
+
+/// `size_pt` in sixteenths of a point, from 1 to 65535, or 0 when it is not positive and finite.
+priv fn quantise(size_pt: f32) -> u32 {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0 }
+    std.num.clamp<u32>((size_pt.to_f64() * 16.0 + 0.5).to_u32(), 1, 65535)
+}
+
+/// The font for `face`, borrowed from the cache.
+priv fn cached_font(mut f: Fonts, size_milli: u32, face: u32) -> Option<Ref> needs { Core, std.Unsafe } {
+    if size_milli == 0 || size_milli > 65535 || face == FACE_MONO || face == FACE_TABULAR_MONO { return .None }
+    for item in f.items {
+        if item.size_milli == size_milli && item.face == face { return .Some(item.font) }
+    }
+    let size = std.num.max<f64>(size_milli.to_f64() / 16.0, 6.0)
+    let .Some(font) = make_font(size, face) else { return .None }
+    let item = CachedFont { size_milli, face, font }
+    if f.items.len() < MAX_FONTS {
+        f.items.push(item)
+    } else {
+        Core.release(f.items[f.next].font)
+        f.items[f.next] = item
+        f.next = (f.next + 1) % MAX_FONTS
+    }
+    .Some(font)
+}
+
+/// The value of a constant CoreText exports. Those are initialised before any app code runs and never
+/// change, and each binding names the constant's own type; that is what makes the unsafe read sound.
+priv fn constant(address: std.ffi.Ptr<Ref>) -> Ref needs { std.Unsafe } { address.read() }
+
+/// The system font at `size` points, with its weight and then its optical size applied. A step CoreText
+/// refuses leaves the font as it was, as upstream does.
+priv fn make_font(size: f64, face: u32) -> Option<Ref> needs { Core, std.Unsafe } {
+    let .Some(plain) = Core.new_ui_font(SYSTEM_FONT, size, .None) else { return .None }
+    let weighted = match weight_trait(face) {
+        .Some(weight) => swap(plain, make_weighted(plain, size, weight))
+        .None => plain
+    }
+    .Some(swap(weighted, make_optical(weighted, size)))
+}
+
+/// `new` in place of `old`, which is then released; `old` when there is no `new`.
+priv fn swap(old: Ref, new: Option<Ref>) -> Ref needs { Core } {
+    let .Some(font) = new else { return old }
+    Core.release(old)
+    font
+}
+
+/// CoreText's weight for a face, or `.None` for regular.
+priv fn weight_trait(face: u32) -> Option<f64> {
+    match face {
+        1 => .Some(0.23)
+        2 => .Some(0.30)
+        3 => .Some(0.40)
+        FACE_LIGHT => .Some(-0.40)
+        _ => .None
+    }
+}
+
+priv fn make_weighted(font: Ref, size: f64, weight: f64) -> Option<Ref> needs { Core, std.Unsafe } {
+    let .Some(traits) = make_number_entry(constant(Core.weight_key()), weight) else { return .None }
+    defer Core.release(traits)
+    let .Some(attributes) = make_entry(constant(Core.traits_key()), traits) else { return .None }
+    defer Core.release(attributes)
+    let .Some(descriptor) = Core.new_descriptor(attributes) else { return .None }
+    defer Core.release(descriptor)
+    Core.new_font_copy(font, size, .None, descriptor)
+}
+
+priv fn make_optical(font: Ref, size: f64) -> Option<Ref> needs { Core, std.Unsafe } {
+    let .Some(plain) = Core.new_font_descriptor(font) else { return .None }
+    defer Core.release(plain)
+    let .Some(attributes) = make_number_entry(constant(Core.optical_size_key()), size) else { return .None }
+    defer Core.release(attributes)
+    let .Some(descriptor) = Core.new_descriptor_copy(plain, attributes) else { return .None }
+    defer Core.release(descriptor)
+    Core.new_font(descriptor, size, .None)
+}
+
+/// A dictionary of one entry.
+priv fn make_entry(key: Ref, value: Ref) -> Option<Ref> needs { Core } {
+    Core.new_dictionary(.None, [key], [value], 1, Core.key_callbacks(), Core.value_callbacks())
+}
+
+priv fn make_number_entry(key: Ref, value: f64) -> Option<Ref> needs { Core } {
+    let .Some(number) = Core.new_number(.None, CGFLOAT, [value]) else { return .None }
+    defer Core.release(number)
+    make_entry(key, number)
+}
+
+/// A `CTLine`, or `.None` when `text` is empty or not UTF-8.
+priv fn make_line(font: Ref, text: [u8]) -> Option<Ref> needs { Core, std.Unsafe } {
+    if text.len() == 0 { return .None }
+    let .Some(string) = Core.new_string(.None, text, UTF8, false) else { return .None }
+    defer Core.release(string)
+    let .Some(attributes) = make_entry(constant(Core.font_key()), font) else { return .None }
+    defer Core.release(attributes)
+    let .Some(attributed) = Core.new_attributed(.None, string, attributes) else { return .None }
+    defer Core.release(attributed)
+    Core.new_line(attributed)
+}
+
+/// Whether a run of `line` has colour glyphs, such as emoji.
+priv fn needs_colour(line: Ref) -> bool needs { Core, std.Unsafe } {
+    let .Some(runs) = Core.line_runs(line) else { return false }
+    for r in 0..Core.array_count(runs) {
+        let .Some(font) = run_font(Core.array_at(runs, r)) else { continue }
+        if (Core.font_traits(font) & COLOR_GLYPHS) != 0 { return true }
+    }
+    false
+}
+
+/// The font CoreText chose for a run, borrowed from it.
+priv fn run_font(run: Ref) -> Option<Ref> needs { Core, std.Unsafe } {
+    Core.dictionary_value(Core.run_attributes(run), constant(Core.font_key()))
+}
+
+/// A cell for each glyph of `line` that has ink, or `.None` when one is out of range.
+priv fn glyph_cells(line: Ref, scale: f32, frac: f32) -> Option<Vec<Cell>> needs { Core, std.Unsafe } {
+    let cells: Vec<Cell> = []
+    let .Some(runs) = Core.line_runs(line) else { return .None }
+    for r in 0..Core.array_count(runs) {
+        let run = Core.array_at(runs, r)
+        let count = Core.run_count(run)
+        if count <= 0 { continue }
+        let .Some(font) = run_font(run) else { return .None }
+        let whole_pixels = Core.font_size(font) * scale.to_f64() > WHOLE_PIXEL_SIZE
+        let glyphs = Vec.filled<u16>(count.to_u64(), 0)
+        let at = Vec.filled<Point>(count.to_u64(), Point { x: 0.0, y: 0.0 })
+        Core.run_glyphs(run, Range { from: 0, count }, mut glyphs)
+        Core.run_positions(run, Range { from: 0, count }, mut at)
+        for i in 0..glyphs.len() {
+            let bounds = Core.glyph_bounds(font, HORIZONTAL, [glyphs[i]], .None, 1)
+            if bounds.w <= 0.0 || bounds.h <= 0.0 { continue }
+            // Pixels from the pen's pixel. Upstream adds the whole pen in f32. The fraction does not say how that
+            // sum rounds, so this one is exact: they part only within f32's error of a quarter pixel.
+            let x = frac.to_f64() + at[i].x.to_f32().to_f64() * scale.to_f64()
+            let y = - at[i].y.to_f32() * scale
+            let .Some(cell) = glyph_cell(font, glyphs[i], x, y, bounds, scale, whole_pixels) else { return .None }
+            cells.push(cell)
+        }
+    }
+    .Some(move cells)
+}
+
+/// The cell of a glyph whose origin is at (`x`, `y`) pixels, y down, and whose outline has `bounds`, in points
+/// with y up.
+priv fn glyph_cell(font: Ref, glyph: u16, x: f64, y: f32, bounds: Rect, scale: f32, whole_pixels: bool) -> Option<Cell> {
+    // Half a pixel rounds up, also left of the pen: upstream rounds the position on the screen.
+    let pixel = if whole_pixels { std.f64.floor(x + 0.5) } else { std.f64.floor(x) }
+    let shift = if whole_pixels { 0.0 } else { std.f64.floor((x - pixel) * 4.0) * 0.25 }
+    // One pixel of padding for antialiasing.
+    let left = std.f64.floor((bounds.x.to_f32() * scale).to_f64() + shift) - 1.0
+    let below = std.f64.floor((bounds.y.to_f32() * scale).to_f64()) - 1.0
+    let right = std.f64.ceil(((bounds.x + bounds.w).to_f32() * scale).to_f64() + shift) + 1.0
+    let above = std.f64.ceil(((bounds.y + bounds.h).to_f32() * scale).to_f64()) + 1.0
+    for v in [x, y.to_f64(), left, below, right, above] {
+        // Written so that NaN fails too.
+        if !(std.f64.abs(v) <= MAX_COORDINATE) { return .None }
+    }
+    let baseline = std.f32.round(y).to_f64()
+    .Some(Cell {
+        font
+        glyph
+        left: (pixel + left).to_i32()
+        top: (baseline - above).to_i32()
+        right: (pixel + right).to_i32()
+        bottom: (baseline - below).to_i32()
+        origin_x: shift - left
+        origin_y: - below
+    })
+}
+
+/// Coverage of `width` by `height` pixels whose bottom-left is (`left`, `bottom`). Each glyph goes through
+/// the same transforms as upstream's atlas raster; CoreGraphics composites the ones that overlap.
+priv fn draw(cells: [Cell], left: i32, bottom: i32, width: i32, height: i32, scale: f64) -> Option<Vec<u8>> needs { Core } {
+    if width == 0 || height == 0 { return .Some([]) }
+    let row = width.to_u64()
+    let rows = height.to_u64()
+    let .Some(gray) = Core.new_gray() else { return .None }
+    defer Core.release_space(gray)
+    let .Some(context) = Core.new_bitmap(.None, row, rows, 8, row, gray, 0) else { return .None }
+    defer Core.release_context(context)
+    // `copy_out` below reads whole rows without padding.
+    if Core.bitmap_row_bytes(context) != row { return .None }
+
+    Core.clear(context, Rect { x: 0.0, y: 0.0, w: width.to_f64(), h: height.to_f64() })
+    Core.allow_antialiasing(context, true)
+    Core.set_antialiasing(context, true)
+    Core.allow_smoothing(context, false)
+    Core.set_subpixels(context, true)
+    Core.allow_subpixels(context, true)
+    Core.set_gray(context, 1.0, 1.0)
+    for c in cells {
+        Core.save(context)
+        Core.translate(context, (c.left - left).to_f64(), (bottom - c.bottom).to_f64())
+        Core.scale(context, scale, scale)
+        Core.draw_glyphs(c.font, [c.glyph], [Point { x: c.origin_x / scale, y: c.origin_y / scale }], 1, context)
+        Core.restore(context)
+    }
+
+    let .Some(pixels) = Core.bitmap_data(context) else { return .None }
+    let out = Vec.filled<u8>(row * rows, 0)
+    let _ = Core.copy_out(mut out, pixels, row * rows)
+    .Some(move out)
+}

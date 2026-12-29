@@ -19,10 +19,6 @@
 /// set a field, never across a call that can call back.
 namespace bloodhost.screen
 
-/// `ui_metal_*`'s renderer, `UiMetal *`.
-@derive(Copy)
-@repr(transparent) priv struct Renderer { priv raw: u64 }
-
 /// The one finger the view follows. `multipleTouchEnabled` is off by default, so UIKit reports no other.
 @derive(Copy)
 priv enum Finger {
@@ -37,7 +33,7 @@ priv struct Screen {
     view: bloodhost.uikit.Obj
     url: Option<bloodhost.uikit.Obj>
     session: u64
-    renderer: Option<Renderer> = .None
+    renderer: Option<bloodhost.metal.Renderer> = .None
     link: Option<bloodhost.uikit.Obj> = .None
     width: f64 = 0.0
     height: f64 = 0.0
@@ -50,6 +46,10 @@ priv struct Screen {
     retry: bool = false
     /// Blood trapped inside an event. The session may be inconsistent, so it gets no more events.
     failed: bool = false
+    /// The game changed since it was last written. Only a successful write clears this.
+    unsaved: bool = false
+    /// The last write failed, which has been logged.
+    save_failed: bool = false
 }
 
 const VIEW_CLASS: std.ffi.CStr = c"BloodLightsScreen"
@@ -65,28 +65,6 @@ const TYPES_0: std.ffi.CStr = c"v@:"
 const TYPES_1: std.ffi.CStr = c"v@:@"
 const TYPES_2: std.ffi.CStr = c"v@:@@"
 
-/// The parts of upstream `pkg/ui/mac/metal_mac.m` that iOS needs.
-pub extern service Metal {
-    priv fn create(layer: bloodhost.uikit.Obj, width: u32, height: u32, scale: f32, headless: bool) -> Option<Renderer> = "ui_metal_create"
-    priv fn resize(renderer: Renderer, width: u32, height: u32, scale: f32) = "ui_metal_resize"
-    priv fn destroy(renderer: Renderer) = "ui_metal_destroy"
-    priv fn dropped_frames(renderer: Renderer) -> u64 = "ui_metal_dropped_frames"
-    priv fn measure_text(renderer: Renderer, text: [u8], size_pt: f32, weight: u32, family: [u8]) -> f32 = "ui_metal_measure_text"
-    priv fn font_metrics(renderer: Renderer, size_pt: f32, face: u32, @ptr mut out: [f32]) -> bool = "ui_metal_font_metrics"
-    priv fn render(
-        renderer: Renderer,
-        @ptr quads: [ui.engine.QuadInst], quad_count: u32,
-        @ptr tris: [ui.engine.TriInst], tri_count: u32,
-        @ptr icons: [ui.engine.IconRun], icon_count: u32,
-        @ptr runs: [ui.engine.TextRun], run_count: u32,
-        text: [u8],
-        @ptr strokes: [ui.engine.StrokeInst], stroke_count: u32,
-        @ptr images: [ui.engine.ImageInst], image_count: u32,
-        @ptr clips: [ui.engine.ClipRect], clip_count: u32,
-        sidebar_width: f32, flags: u32,
-    ) -> u64 = "ui_metal_render_frame"
-}
-
 /// This file's own C symbols: method implementations for the runtime, and the trap boundary.
 pub extern service Imps {
     @c_symbol("app_screen_layer_class") fn layer_class() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel) -> bloodhost.uikit.Obj>
@@ -98,7 +76,8 @@ pub extern service Imps {
     @c_symbol("app_touches_moved") fn touches_moved() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj, Option<bloodhost.uikit.Obj>) -> ()>
     @c_symbol("app_touches_ended") fn touches_ended() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj, Option<bloodhost.uikit.Obj>) -> ()>
     @c_symbol("app_touches_cancelled") fn touches_cancelled() -> std.ffi.CFn<fn(bloodhost.uikit.Obj, bloodhost.uikit.Sel, bloodhost.uikit.Obj, Option<bloodhost.uikit.Obj>) -> ()>
-    fn session_event(session: u64, screen: u64, kind: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool) -> u32 = "app_session_event"
+    fn session_route(session: u64, kind: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool) -> u32 = "app_session_route"
+    fn session_frame(session: u64, screen: u64) -> u32 = "app_session_frame"
     fn trap_code() -> i32 = "blood_last_trap_code"
     fn trap_message() -> Option<str> = "blood_last_trap_msg"
 }
@@ -165,7 +144,7 @@ priv fn background() -> bloodhost.uikit.Obj needs { bloodhost.uikit.Kit } {
         channel(bloodlights.BACKGROUND, 16), channel(bloodlights.BACKGROUND, 8), channel(bloodlights.BACKGROUND, 0), 1.0)
 }
 
-/// Stops events and frames while the scene is inactive.
+/// Stops events and frames while the scene is inactive. Tries once more to save a game that could not be saved.
 pub fn suspend(view: bloodhost.uikit.Obj) needs { bloodhost.uikit.Kit } {
     let .Some(s) = screen_of(view) else { return }
     update(bloodhost.uikit.Kit.view_tag(view)) { mut s =>
@@ -173,6 +152,7 @@ pub fn suspend(view: bloodhost.uikit.Obj) needs { bloodhost.uikit.Kit } {
         s.finger = .Away
     }
     if s.link is .Some(link) { bloodhost.uikit.Kit.set_link_paused(link, true) }
+    if !s.failed { save_changes(bloodhost.uikit.Kit.view_tag(view)) }
 }
 
 /// Undoes `suspend`. Forgetting the size makes the next layout redraw everything.
@@ -218,7 +198,7 @@ pub fn did_move_to_window(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel) {
 /// Keeps the renderer the size of the view and has the game draw at each new size.
 @c_fn("app_screen_layout")
 pub fn layout_subviews(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel) {
-    provide { bloodhost.uikit.Kit, Metal, Imps } {
+    provide { bloodhost.uikit.Kit, Imps, bloodhost.metal.Gpu, bloodtext.Core, std.Unsafe } {
         if bloodhost.uikit.Kit.find_class(VIEW_CLASS) is .Some(class) { bloodhost.uikit.Kit.super_layout_subviews(this, class) }
         let .Some(s) = screen_of(this) else { return }
         let bounds = bloodhost.uikit.Kit.view_bounds(this)
@@ -230,14 +210,11 @@ pub fn layout_subviews(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel) {
         if s.renderer is .Some(_) && width == s.width && height == s.height && scale == s.scale { return }
         let renderer = match s.renderer {
             .Some(r) => {
-                Metal.resize(r, width.to_u32(), height.to_u32(), scale.to_f32())
+                bloodhost.metal.resize(r, width, height, scale)
                 r
             }
             .None => {
-                let .Some(r) = Metal.create(bloodhost.uikit.Kit.view_layer(this), width.to_u32(), height.to_u32(), scale.to_f32(), false) else {
-                    bloodhost.uikit.log("Blood Lights: cannot initialize Metal")
-                    return
-                }
+                let .Some(r) = bloodhost.metal.create(bloodhost.uikit.Kit.view_layer(this), width, height, scale) else { return }
                 r
             }
         }
@@ -263,10 +240,10 @@ pub fn tick(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel, link: bloodhost
 
 @c_fn("app_screen_dealloc")
 pub fn dealloc(this: bloodhost.uikit.Obj, cmd: bloodhost.uikit.Sel) {
-    provide { bloodhost.uikit.Kit, Metal } {
+    provide { bloodhost.uikit.Kit, bloodhost.metal.Gpu, bloodtext.Core } {
         if screen_of(this) is .Some(s) {
             let _ = std.hot.try_box_drop<Screen>(bloodhost.uikit.Kit.view_tag(this))
-            if s.renderer is .Some(r) { Metal.destroy(r) }
+            if s.renderer is .Some(r) { bloodhost.metal.destroy(r) }
             if s.url is .Some(url) { bloodhost.uikit.Kit.release(url) }
             let _ = bloodhost.ios.close(s.session)
         }
@@ -333,18 +310,23 @@ priv fn track(view: bloodhost.uikit.Obj, at: bloodhost.uikit.Point) needs { bloo
 
 priv fn wire(points: f64) -> i32 { (points * WIRE_SCALE).round().to_i32() }
 
-/// Hands one event to the game, then does what it asks for: another frame, or a save.
+/// Hands one event to the game, saves the game if it changed, and then draws. Drawing may wait for the GPU, so
+/// it comes last. A failed save is tried again on the next event that is not a display refresh, which would
+/// try on every frame of an animation.
 priv fn send(view: bloodhost.uikit.Obj, kind: u32, a: f64, b: f64) needs { bloodhost.uikit.Kit, Imps } {
     let handle = bloodhost.uikit.Kit.view_tag(view)
     let .Some(s) = load(handle) else { return }
     if s.suspended || s.in_flight || s.failed || s.renderer is .None { return }
     update(handle) { mut s => s.in_flight = true }
     let now_ns = (bloodhost.uikit.Kit.media_time() * NANOSECONDS).to_u64()
-    let requests = Imps.session_event(s.session, handle, kind, wire(a), wire(b), now_ns, bloodhost.uikit.Kit.reduce_motion())
-    let failed = Imps.trap_code() != 0
-    if failed {
-        let why = Imps.trap_message() ?? "unknown trap"
-        bloodhost.uikit.log("Blood frame failed: $why")
+    let changed = Imps.session_route(s.session, kind, wire(a), wire(b), now_ns, bloodhost.uikit.Kit.reduce_motion()) != 0
+    let failed = trapped()
+    let requests: u32 = 0
+    if !failed {
+        if changed { update(handle) { mut s => s.unsaved = true } }
+        if changed || kind != ui.engine.EV_TICK { save_changes(handle) }
+        requests = Imps.session_frame(s.session, handle)
+        failed = trapped()
     }
     update(handle) { mut s =>
         s.in_flight = false
@@ -353,16 +335,28 @@ priv fn send(view: bloodhost.uikit.Obj, kind: u32, a: f64, b: f64) needs { blood
     let .Some(after) = load(handle) else { return }
     let wants_frame = after.retry || (requests & ui.ios.REQ_WANTS_FRAME) != 0
     if after.link is .Some(link) { bloodhost.uikit.Kit.set_link_paused(link, failed || !wants_frame) }
-    if !failed && (requests & ui.ios.REQ_SNAPSHOT) != 0 { write_save(after) }
 }
 
-/// Runs the game for one event. It is a C function called through the C ABI because that is where a
-/// trap stops: this then returns 0, and `trap_code` tells `send` why.
-@c_fn("app_session_event")
-pub fn session_event(session: u64, screen: u64, kind: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool) -> u32 {
-    provide { ui.WindowHost } {
-        bloodhost.ios.event(session, screen, ui.engine.HostEvent { kind, mods: 0, a, b, t_ns: now_ns }, reduce_motion)
-    }
+/// Whether the C function that just returned ended in a trap, which is then logged.
+priv fn trapped() -> bool needs { bloodhost.uikit.Kit, Imps } {
+    if Imps.trap_code() == 0 { return false }
+    let why = Imps.trap_message() ?? "unknown trap"
+    bloodhost.uikit.log("Blood frame failed: $why")
+    true
+}
+
+/// Runs the game for one event, and returns 1 if it has to be saved. This and `session_frame` are C functions
+/// called through the C ABI because that is where a trap stops: they then return 0, and `trapped` tells
+/// `send`. A trap inside one of the `blood_ui_*` callbacks stops at that callback instead, and is not reported.
+@c_fn("app_session_route")
+pub fn session_route(session: u64, kind: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool) -> u32 {
+    if bloodhost.ios.route(session, ui.engine.HostEvent { kind, mods: 0, a, b, t_ns: now_ns }, reduce_motion) { 1 } else { 0 }
+}
+
+/// Draws the game if it has to be, and returns `ui.ios.REQ_*` bits.
+@c_fn("app_session_frame")
+pub fn session_frame(session: u64, screen: u64) -> u32 {
+    provide { ui.WindowHost } { bloodhost.ios.frame(session, screen) }
 }
 
 /// The saved bytes, or none when there is no save. The model rejects anything that is not a game.
@@ -375,7 +369,11 @@ priv fn read_save(url: Option<bloodhost.uikit.Obj>) -> Vec<u8> needs { bloodhost
     bytes
 }
 
-priv fn write_save(s: Screen) needs { bloodhost.uikit.Kit } {
+/// Writes the game if it has changes that are not saved. A failure keeps them for the next try, and is logged
+/// once until a write succeeds.
+priv fn save_changes(handle: u64) needs { bloodhost.uikit.Kit } {
+    let .Some(s) = load(handle) else { return }
+    if !s.unsaved { return }
     let .Some(bytes) = bloodhost.ios.save(s.session) else { return }
     let saved = match s.url {
         .Some(url) => {
@@ -384,28 +382,41 @@ priv fn write_save(s: Screen) needs { bloodhost.uikit.Kit } {
         }
         .None => false
     }
-    if !saved { bloodhost.uikit.log("Blood Lights: cannot save the game") }
+    if !saved && !s.save_failed { bloodhost.uikit.log("Blood Lights: cannot save the game") }
+    update(handle) { mut s =>
+        s.unsaved = !saved
+        s.save_failed = !saved
+    }
 }
 
 /// The screen an event is running for, if `host` names one: what every callback below acts on.
-priv fn active(host: u64) -> Option<(Screen, Renderer)> {
+priv fn active(host: u64) -> Option<Screen> {
     let .Some(s) = load(host) else { return .None }
-    let .Some(renderer) = s.renderer else { return .None }
-    if s.in_flight { .Some((s, renderer)) } else { .None }
+    if s.in_flight { .Some(s) } else { .None }
 }
 
 @export("blood_ui_measure_text")
 pub fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 {
-    let .Some((_, renderer)) = active(host) else { return 0.0 }
-    provide { Metal } { Metal.measure_text(renderer, text, size_pt, weight.to_u32(), family) }
+    let .Some(s) = active(host) else { return 0.0 }
+    let .Some(renderer) = s.renderer else { return 0.0 }
+    provide { bloodtext.Core, std.Unsafe, objc.Runtime, objc.DarwinAutoreleasePool } {
+        bloodhost.metal.measure(renderer, text, size_pt, weight, family)
+    }
 }
 
+/// Writes ascent, descent, leading and cap height.
 @export("blood_ui_font_metrics")
 pub fn font_metrics(host: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 {
-    let .Some((_, renderer)) = active(host) else { return 0 }
+    let .Some(s) = active(host) else { return 0 }
+    let .Some(renderer) = s.renderer else { return 0 }
     if out.len < ui.FONT_METRICS_LEN { return 0 }
-    provide { Metal } {
-        if Metal.font_metrics(renderer, size_pt, face.to_u32(), mut out) { ui.FONT_METRICS_LEN } else { 0 }
+    provide { bloodtext.Core, std.Unsafe, objc.Runtime, objc.DarwinAutoreleasePool } {
+        let .Some(m) = bloodhost.metal.metrics(renderer, size_pt, face) else { return 0 }
+        out[0] = m.ascent
+        out[1] = m.descent
+        out[2] = m.leading
+        out[3] = m.cap_height
+        ui.FONT_METRICS_LEN
     }
 }
 
@@ -424,16 +435,13 @@ pub fn present_frame(
     flags: u64,
     sidebar_w_milli: u64,
 ) -> u64 {
-    let .Some((_, renderer)) = active(host) else { return 0 }
+    let .Some(s) = active(host) else { return 0 }
+    let .Some(renderer) = s.renderer else { return 0 }
     if flags != 0 || sidebar_w_milli != 0 { return 0 }
-    provide { Metal } {
-        let dropped = Metal.dropped_frames(renderer)
-        let spent = Metal.render(renderer, quads, quads.len.to_u32(), tris, tris.len.to_u32(), icons, icons.len.to_u32(),
-            runs, runs.len.to_u32(), text, strokes, strokes.len.to_u32(), images, images.len.to_u32(),
-            clips, clips.len.to_u32(), 0.0, 0)
-        let retry = Metal.dropped_frames(renderer) != dropped
-        update(host) { mut s => s.retry = retry }
-        spent
+    provide { bloodhost.uikit.Kit, bloodhost.metal.Gpu, bloodtext.Core, std.Unsafe, objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool } {
+        let presented = bloodhost.metal.render(renderer, quads, tris, icons, runs, text, strokes, images, clips)
+        update(host) { mut s => s.retry = !presented }
+        if presented { 1 } else { 0 }
     }
 }
 
@@ -449,7 +457,7 @@ pub fn a11y_update(
     focus_id: u64,
     focus_changed: u64,
 ) -> u64 {
-    let .Some((s, _)) = active(host) else { return 0 }
+    let .Some(s) = active(host) else { return 0 }
     provide { bloodhost.uikit.Kit, std.Unsafe } {
         let shown = bloodhost.uikit.Kit.accessibility_elements(s.view)
         let reuse = shown is .Some(old) && bloodhost.uikit.Kit.array_count(old) == nodes.len

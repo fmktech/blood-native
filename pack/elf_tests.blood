@@ -1,0 +1,124 @@
+/// Tests for the linker, on the small object in `testdata`. The emulator's own loader is the judge
+/// of the real library.
+namespace bloodpack.elf_tests
+
+fn object() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("pack/testdata/tiny.o")? }
+
+fn system() -> Vec<bloodpack.elf.Library> {
+    let out: Vec<bloodpack.elf.Library> = Vec.new()
+    out.push(bloodpack.elf.Library { name: "libunused.so", names: ["other"] })
+    out.push(bloodpack.elf.Library { name: "libc.so", names: ["puts", "environ"] })
+    out
+}
+
+fn number(data: [u8], at: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..count { out |= data[at + i].to_u64() << (8 * i) }
+    out
+}
+
+/// The value of a tag in the dynamic table, which the fourth program header names.
+fn tag(so: [u8], wanted: u64) -> Option<u64> {
+    let at = number(so, 64 + 3 * 56 + 8, 8)
+    while number(so, at, 8) != 0 {
+        if number(so, at, 8) == wanted { return .Some(number(so, at + 8, 8)) }
+        at += 16
+    }
+    .None
+}
+
+fn name_at(so: [u8], at: u64) -> str {
+    let out = ""
+    let i = (tag(so, 5) ?? 0) + at
+    while so[i] != 0 {
+        out.push_scalar(so[i].to_u32())
+        i += 1
+    }
+    out
+}
+
+test "the loader's hash" {
+    // From the ELF specification's function, run on two of Android's names.
+    assert bloodpack.elf.hash("") == 0 && bloodpack.elf.hash("puts") == 0x77cb3
+    assert bloodpack.elf.hash("ANativeActivity_onCreate") == 0x75060c5
+}
+
+test "the library loads what it needs and exports what it was asked to" {
+    let whole = provide { std.sys.SystemFs } { object()? }
+    let made = bloodpack.elf.link(whole.view_of(), "libtiny.so", ["entry"], system())?
+    let so = made.view_of()
+    assert name_at(so, tag(so, 1) ?? 0) == "libc.so" && name_at(so, tag(so, 14) ?? 0) == "libtiny.so"
+    // The names: none, two imports, one export.
+    let symbols = tag(so, 6) ?? 0
+    assert number(so, (tag(so, 4) ?? 0) + 4, 4) == 4
+    let last = symbols + 3 * 24
+    assert name_at(so, number(so, last, 4)) == "entry" && number(so, last + 6, 2) != 0
+    assert number(so, symbols + 24 + 6, 2) == 0 && number(so, symbols + 48 + 6, 2) == 0
+    // The start function is run: its array holds one address.
+    assert tag(so, 27) == .Some(8)
+}
+
+test "a name is found through the hash table" {
+    let whole = provide { std.sys.SystemFs } { object()? }
+    let made = bloodpack.elf.link(whole.view_of(), "libtiny.so", ["entry"], system())?
+    let so = made.view_of()
+    let table = tag(so, 4) ?? 0
+    let buckets = number(so, table, 4)
+    for name in ["puts", "environ", "entry"] {
+        let i = number(so, table + 8 + bloodpack.elf.hash(name).to_u64() % buckets * 4, 4)
+        while i != 0 && name_at(so, number(so, (tag(so, 6) ?? 0) + i * 24, 4)) != name {
+            i = number(so, table + 8 + (buckets + i) * 4, 4)
+        }
+        assert i != 0
+    }
+}
+
+test "parts load on their own pages, and none can be both written and run" {
+    let whole = provide { std.sys.SystemFs } { object()? }
+    let made = bloodpack.elf.link(whole.view_of(), "libtiny.so", ["entry"], system())?
+    let so = made.view_of()
+    let end: u64 = 0
+    for i in 0..3u64 {
+        let p = 64 + i * 56
+        assert number(so, p, 4) == 1 && number(so, p + 4, 4) != 7
+        let address = number(so, p + 16, 8)
+        assert address % 16384 == number(so, p + 8, 8) % 16384
+        assert i == 0 || address / 16384 > (end - 1) / 16384
+        end = address + number(so, p + 40, 8)
+    }
+    // The 400 bytes of zeros are in memory, not in the file.
+    let data = 64 + 2 * 56
+    assert number(so, data + 40, 8) >= number(so, data + 32, 8) + 400
+}
+
+test "every address the loader corrects is in a part it may write" {
+    let whole = provide { std.sys.SystemFs } { object()? }
+    let made = bloodpack.elf.link(whole.view_of(), "libtiny.so", ["entry"], system())?
+    let so = made.view_of()
+    let from = number(so, 64 + 56 + 16, 8)
+    let count = (tag(so, 8) ?? 0) / 24
+    // Two table entries, the start function, and slots for `puts` and `environ`.
+    assert count == 5
+    for i in 0..count { assert number(so, (tag(so, 7) ?? 0) + i * 24, 8) >= from }
+}
+
+fn refusal(object: [u8], exports: Vec<str>, libraries: Vec<bloodpack.elf.Library>) -> str {
+    try {
+        let _ = bloodpack.elf.link(object, "libtiny.so", exports, libraries)?
+        "linked"
+    } catch {
+        bloodpack.elf.Refused { message } => message,
+    }
+}
+
+test "what it cannot link is refused by name" {
+    let whole = provide { std.sys.SystemFs } { object()? }
+    let few: Vec<bloodpack.elf.Library> = [bloodpack.elf.Library { name: "libc.so", names: ["puts"] }]
+    assert refusal(whole.view_of(), ["entry"], few) == "environ is in none of the libraries"
+    let twice = system()
+    twice[0].names.push("puts")
+    assert refusal(whole.view_of(), ["entry"], twice) == "a name is in two libraries"
+    assert refusal(whole.view_of(), ["exit"], system()) == "the object has no exit"
+    assert refusal(std.bytes.of_str("not an object at all").view_of(), ["entry"], system()) == "not an arm64 object"
+    assert refusal(whole.view_of()[0..whole.len() / 2], ["entry"], system()) == "the object ends too early"
+}

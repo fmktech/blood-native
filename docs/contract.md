@@ -39,13 +39,13 @@ pub fn Model.take_dirty(mut m: Model) -> bool       // returns dirty and clears 
 impl ui.App<Msg> for Model                          // `on` sets dirty only when state changed
 ```
 
-## `host/ios.blood` (namespace `bloodhost.ios`): the four C exports
+## `host/ios.blood` (namespace `bloodhost.ios`): the game session
 
-`blood_ios_open`, `blood_ios_close`, `blood_ios_event`, `blood_ios_snapshot`, with the signatures
-`pkg/ui/ios/BloodViewController.m` calls. A session lives in `std.hot`. No game logic here.
+`open`, `close`, `event` and `save`, plain Blood functions that `host/screen.blood` calls.
+A session lives in `std.hot`. No game logic and no UIKit here.
 
 ## `host/`: package `bloodhost`
 
-The UIKit host in Blood, designed in `host-design.md`, plus `Info.plist`.
-Upstream renderer `mac/metal_mac.m` compiles unmodified from `vendor/blood`.
+The UIKit host in Blood, designed in `host-design.md`. `tools/plist.blood` renders `Info.plist`.
+The Metal renderer (`metal.blood`, `letters.blood`, `shaders.blood`) and `text/` are designed in `metal-design.md`.
 Bundle id `dev.local.bloodlights`, executable `BloodLights`, simulator device `BloodLights POC`.

@@ -1,0 +1,126 @@
+/// EGL and OpenGL ES 3: only what the renderer calls.
+namespace blooddroid.gl
+
+@derive(Copy)
+@repr(transparent) pub struct Display { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Config { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Context { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Surface { priv raw: u64 }
+
+pub extern service Egl {
+    priv fn display(id: u64) -> Option<Display> = "eglGetDisplay"
+    priv fn initialize(d: Display, major: u64, minor: u64) -> u32 = "eglInitialize"
+    priv fn choose(d: Display, @ptr attributes: [i32], mut out: Option<Config>, size: i32, mut count: i32) -> u32 = "eglChooseConfig"
+    priv fn context(d: Display, c: Config, share: u64, @ptr attributes: [i32]) -> Option<Context> = "eglCreateContext"
+    priv fn surface(d: Display, c: Config, w: blooddroid.ndk.Window, @ptr attributes: [i32]) -> Option<Surface> = "eglCreateWindowSurface"
+    priv fn make_current(d: Display, draw: Option<Surface>, read: Option<Surface>, c: Option<Context>) -> u32 = "eglMakeCurrent"
+    priv fn swap(d: Display, s: Surface) -> u32 = "eglSwapBuffers"
+    priv fn destroy_surface(d: Display, s: Surface) -> u32 = "eglDestroySurface"
+    priv fn destroy_context(d: Display, c: Context) -> u32 = "eglDestroyContext"
+    priv fn error() -> i32 = "eglGetError"
+}
+
+pub extern service Gl {
+    fn error() -> u32 = "glGetError"
+    fn string(name: u32) -> Option<std.ffi.CStr> = "glGetString"
+    fn enable(what: u32) = "glEnable"
+    fn disable(what: u32) = "glDisable"
+    fn blend(source: u32, target: u32) = "glBlendFunc"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn shader_source(shader: u32, count: i32, @ptr sources: [u64], lengths: u64) = "glShaderSource"
+    fn compile(shader: u32) = "glCompileShader"
+    fn shader_value(shader: u32, name: u32, mut out: i32) = "glGetShaderiv"
+    fn shader_log(shader: u32, size: i32, mut len: i32, @ptr mut out: [u8]) = "glGetShaderInfoLog"
+    fn delete_shader(shader: u32) = "glDeleteShader"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn attach(program: u32, shader: u32) = "glAttachShader"
+    fn link(program: u32) = "glLinkProgram"
+    fn pixel_store(name: u32, value: i32) = "glPixelStorei"
+    fn program_value(program: u32, name: u32, mut out: i32) = "glGetProgramiv"
+    fn use_program(program: u32) = "glUseProgram"
+    fn uniform(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn set_float(at: i32, v: f32) = "glUniform1f"
+    fn set_vec4(at: i32, x: f32, y: f32, z: f32, w: f32) = "glUniform4f"
+    fn gen_buffers(count: i32, mut out: u32) = "glGenBuffers"
+    fn bind_buffer(target: u32, buffer: u32) = "glBindBuffer"
+    fn fill_quads(target: u32, bytes: i64, @ptr data: [ui.engine.QuadInst], usage: u32) = "glBufferData"
+    fn enable_attribute(at: u32) = "glEnableVertexAttribArray"
+    fn attribute(at: u32, size: i32, kind: u32, normalized: u8, stride: i32, offset: u64) = "glVertexAttribPointer"
+    fn int_attribute(at: u32, size: i32, kind: u32, stride: i32, offset: u64) = "glVertexAttribIPointer"
+    fn divisor(at: u32, per: u32) = "glVertexAttribDivisor"
+    fn draw(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    fn draw_instances(mode: u32, first: i32, count: i32, instances: i32) = "glDrawArraysInstanced"
+    fn gen_textures(count: i32, mut out: u32) = "glGenTextures"
+    fn delete_textures(count: i32, @ptr textures: [u32]) = "glDeleteTextures"
+    fn bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn texture_option(target: u32, name: u32, value: i32) = "glTexParameteri"
+    fn fill_texture(target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, @ptr pixels: Option<[u8]>) = "glTexImage2D"
+    fn gen_framebuffers(count: i32, mut out: u32) = "glGenFramebuffers"
+    fn bind_framebuffer(target: u32, framebuffer: u32) = "glBindFramebuffer"
+    fn attach_texture(target: u32, point: u32, kind: u32, texture: u32, level: i32) = "glFramebufferTexture2D"
+    fn framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
+}
+
+const NONE: i32 = 0x3038
+/// Blue, green and red of 8 bits, for windows and OpenGL ES 3.
+const CONFIG: [i32; 11] = [0x3022, 8, 0x3023, 8, 0x3024, 8, 0x3033, 0x0004, 0x3040, 0x0040, NONE]
+const CONTEXT: [i32; 3] = [0x3098, 3, NONE]
+const SURFACE: [i32; 1] = [NONE]
+
+/// A window that can be drawn on. `enter` makes its context current.
+@derive(Copy)
+pub struct Target { display: Display, context: Context, surface: Surface }
+
+/// Every failure is logged with the EGL call that caused it.
+pub fn open(w: blooddroid.ndk.Window) -> Option<Target> needs { Egl, blooddroid.ndk.Ndk } {
+    let display = Egl.display(0) ?? return refused("eglGetDisplay")
+    if Egl.initialize(display, 0, 0) == 0 { return refused("eglInitialize") }
+    let chosen: Option<Config> = .None
+    let count: i32 = 0
+    if Egl.choose(display, CONFIG, mut chosen, 1, mut count) == 0 || count < 1 { return refused("eglChooseConfig") }
+    let config = chosen ?? return refused("eglChooseConfig")
+    let context = Egl.context(display, config, 0, CONTEXT) ?? return refused("eglCreateContext")
+    let surface = Egl.surface(display, config, w, SURFACE) ?? {
+        let _ = Egl.destroy_context(display, context)
+        return refused("eglCreateWindowSurface")
+    }
+    let t = Target { display, context, surface }
+    if Egl.make_current(display, .Some(surface), .Some(surface), .Some(context)) == 0 {
+        close(t)
+        return refused("eglMakeCurrent")
+    }
+    .Some(t)
+}
+
+fn refused(what: str) -> Option<Target> needs { Egl, blooddroid.ndk.Ndk } {
+    blooddroid.ndk.fault("$what failed: EGL error ${Egl.error()}")
+    .None
+}
+
+/// Makes the target's context current. Every frame needs this: Android may close an old activity
+/// after it opened the next one, and `close` leaves the thread without a context.
+pub fn enter(t: Target) -> bool needs { Egl, blooddroid.ndk.Ndk } {
+    if Egl.make_current(t.display, .Some(t.surface), .Some(t.surface), .Some(t.context)) != 0 { return true }
+    let _ = refused("eglMakeCurrent")
+    false
+}
+
+/// Shows what was drawn. False when the surface or the context is lost.
+pub fn present(t: Target) -> bool needs { Egl, blooddroid.ndk.Ndk } {
+    if Egl.swap(t.display, t.surface) != 0 { return true }
+    let _ = refused("eglSwapBuffers")
+    false
+}
+
+/// Destroys the context, and with it every buffer, texture and program.
+pub fn close(t: Target) needs { Egl } {
+    let _ = Egl.make_current(t.display, .None, .None, .None)
+    let _ = Egl.destroy_surface(t.display, t.surface)
+    let _ = Egl.destroy_context(t.display, t.context)
+}

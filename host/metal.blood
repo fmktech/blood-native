@@ -1,0 +1,652 @@
+/// The Metal renderer: device, command queue, layer, pipelines, and one command buffer per frame.
+///
+/// Ownership: every handle in `State` is owned by it and released once, in `destroy`, except `layer`,
+/// which belongs to the view. Everything else a frame creates is autoreleased into that frame's own pool.
+///
+/// Up to `SLOTS` frames are in flight. Each uses its own slot of buffers, which the main thread only
+/// touches while the slot's semaphore says that the GPU is done with them. Metal runs completion
+/// handlers on its own thread, where a trap would end the app, so a handler only signals that semaphore.
+/// The slot keeps its command buffer, and the main thread reads the result when it takes the slot again.
+///
+/// Paint order is upstream's for a frame without overlay or draw-band flags: boxes in the order given,
+/// then text. The game sets neither flag; a box or run that has one is unsupported.
+///
+/// Anything unsupported is logged once per kind and painted magenta over the other boxes: in its own box,
+/// or over the whole screen if it has none.
+namespace bloodhost.metal
+
+/// A libdispatch object. Copying it does not retain.
+@derive(Copy)
+@repr(transparent) pub struct Semaphore { priv raw: u64 }
+
+/// `CGSize`.
+@derive(Copy)
+@repr(C) pub struct Size { pub w: f64, pub h: f64 }
+
+/// `MTLClearColor`: linear components, alpha premultiplied.
+@derive(Copy)
+@repr(C) pub struct Color { pub r: f64, pub g: f64, pub b: f64, pub a: f64 }
+
+/// `Frame` in `bloodhost.shaders`: the view in points, the drawable in pixels, and pixels per point.
+@derive(Copy)
+@repr(C) pub struct Frame {
+    priv view_w: f32
+    priv view_h: f32
+    priv target_w: f32
+    priv target_h: f32
+    priv scale: f32
+    priv unused: f32
+}
+
+/// `MTLRegion`, flattened: the origin's and the size's three `NSUInteger`s each.
+@derive(Copy)
+@repr(C) pub struct Region { pub x: u64, pub y: u64, pub z: u64, pub w: u64, pub h: u64, pub d: u64 }
+
+/// A shared `MTLBuffer` and its size in bytes.
+@derive(Copy)
+priv struct Memory { buffer: bloodhost.uikit.Obj, capacity: u64 }
+
+/// What one frame in flight uses.
+priv struct Slot {
+    /// 1 when the GPU is done with the slot, 0 while it is in use.
+    free: Semaphore
+    quads: Memory
+    clips: Memory
+    stamps: Memory
+    frame: Memory
+    /// The command buffer that last used the slot, until its result has been read.
+    sent: Option<bloodhost.uikit.Obj>
+}
+
+priv struct State {
+    layer: bloodhost.uikit.Obj
+    device: bloodhost.uikit.Obj
+    queue: bloodhost.uikit.Obj
+    boxes: bloodhost.uikit.Obj
+    text: bloodhost.uikit.Obj
+    letters: bloodhost.letters.Letters
+    slots: Vec<Slot>
+    /// The slot the next frame uses.
+    next: u64
+    width: f64
+    height: f64
+    scale: f64
+    /// The unsupported kinds logged so far.
+    reported: Vec<str>
+    /// Text was measured for a font family, which the next frame logs.
+    named_family: bool
+    /// Frames in a row that the GPU failed to finish, counted as `draw` finds out.
+    failures: u64
+}
+
+/// A renderer, held in a `std.hot` box. `destroy` frees it.
+@derive(Copy)
+@repr(transparent) pub struct Renderer { priv state: u64 }
+
+/// Frames the GPU may be working on at once.
+const SLOTS: u64 = 3
+/// Bytes a new quad or clip buffer holds; the game's frame is 27 quads of 80 bytes.
+const BUFFER_BYTES: u64 = 4096
+/// `sizeof(QuadInst)` and `sizeof(ClipRect)`, both also in `ui_types.h`, `sizeof(Stamp)` and `sizeof(Frame)`.
+const QUAD_BYTES: u64 = 80
+const CLIP_BYTES: u64 = 32
+const STAMP_BYTES: u64 = 48
+const FRAME_BYTES: u64 = 24
+/// Vertices of a box or a line of text: two triangles.
+const BOX_VERTICES: u64 = 6
+/// `[[buffer(n)]]` in the shaders. Boxes or stamps are the shape.
+const SHAPES_AT: u64 = 0
+const FRAME_AT: u64 = 1
+const CLIPS_AT: u64 = 2
+/// `[[texture(0)]]`.
+const BITMAP_AT: u64 = 0
+/// `MTLPixelFormatBGRA8Unorm_sRGB`.
+const BGRA8_SRGB: u64 = 81
+/// `MTLLoadActionClear`.
+const LOAD_CLEAR: u64 = 2
+/// `MTLStoreActionStore`.
+const STORE: u64 = 1
+/// `MTLBlendFactorOne` and `MTLBlendFactorOneMinusSourceAlpha`: premultiplied source-over.
+const BLEND_ONE: u64 = 1
+const BLEND_REST: u64 = 5
+/// `MTLPrimitiveTypeTriangle`.
+const TRIANGLES: u64 = 3
+/// `MTLResourceStorageModeShared`.
+const SHARED: u64 = 0
+/// `MTLCommandBufferStatusCompleted`.
+const COMPLETED: u64 = 4
+/// `DISPATCH_TIME_NOW`: as a deadline, do not wait.
+const NOW: u64 = 0
+/// How long a frame waits for a slot before it counts as dropped.
+const FRAME_WAIT_NS: i64 = 8000000
+/// Failed frames in a row that are drawn again. More would only repeat a permanent failure.
+const MAX_FAILURES: u64 = 3
+/// How long teardown waits for each frame in flight.
+const TEARDOWN_WAIT_NS: i64 = 1000000000
+/// The low byte of a face or weight number: the face's slot.
+const FACE_MASK: u64 = 255
+const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+/// The low flag bits this renderer draws. The clip slot sits above bit 16.
+const DRAWN_FLAGS: u32 = ui.engine.QUAD_SQUIRCLE | ui.engine.QUAD_CLIP_INDEX
+const CLIP_SLOT_SHIFT: u32 = 16
+/// Upstream's thresholds below which a quad has no shadow.
+const SHADOW_BLUR_MIN: f32 = 0.01
+const SHADOW_ALPHA_MIN: f32 = 0.001
+
+pub extern service Gpu {
+    fn system_device() -> Option<bloodhost.uikit.Obj> = "MTLCreateSystemDefaultDevice"
+    @objc("newCommandQueue") fn new_queue(device: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+
+    @objc("setDevice:") fn set_device(layer: bloodhost.uikit.Obj, device: bloodhost.uikit.Obj)
+    @objc("setPixelFormat:") fn set_pixel_format(layer: bloodhost.uikit.Obj, format: u64)
+    @objc("setFramebufferOnly:") fn set_framebuffer_only(layer: bloodhost.uikit.Obj, on: bool)
+    @objc("setOpaque:") fn set_opaque(layer: bloodhost.uikit.Obj, on: bool)
+    @objc("setColorspace:") fn set_color_space(layer: bloodhost.uikit.Obj, space: bloodhost.uikit.Obj)
+    @objc("setContentsScale:") fn set_contents_scale(layer: bloodhost.uikit.Obj, scale: f64)
+    @objc("setDrawableSize:") fn set_drawable_size(layer: bloodhost.uikit.Obj, move size: Size)
+    @objc("setMaximumDrawableCount:") fn set_drawable_count(layer: bloodhost.uikit.Obj, count: u64)
+    @c_symbol("kCGColorSpaceSRGB") fn srgb_name() -> std.ffi.Ptr<bloodhost.uikit.Obj>
+    fn new_color_space(name: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj> = "CGColorSpaceCreateWithName"
+    fn release_color_space(space: bloodhost.uikit.Obj) = "CGColorSpaceRelease"
+
+    @objc("nextDrawable") fn next_drawable(layer: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+    @objc("texture") fn drawable_texture(drawable: bloodhost.uikit.Obj) -> bloodhost.uikit.Obj
+    @objc("width") fn texture_width(texture: bloodhost.uikit.Obj) -> u64
+    @objc("height") fn texture_height(texture: bloodhost.uikit.Obj) -> u64
+    @objc("commandBuffer") fn command_buffer(queue: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+    @objc_class("MTLRenderPassDescriptor") fn pass_class() -> bloodhost.uikit.Obj
+    @objc("renderPassDescriptor") fn pass(class: bloodhost.uikit.Obj) -> bloodhost.uikit.Obj
+    @objc("colorAttachments") fn attachments(pass: bloodhost.uikit.Obj) -> bloodhost.uikit.Obj
+    @objc("objectAtIndexedSubscript:") fn attachment(attachments: bloodhost.uikit.Obj, index: u64) -> bloodhost.uikit.Obj
+    @objc("setTexture:") fn set_texture(attachment: bloodhost.uikit.Obj, texture: bloodhost.uikit.Obj)
+    @objc("setLoadAction:") fn set_load_action(attachment: bloodhost.uikit.Obj, action: u64)
+    @objc("setStoreAction:") fn set_store_action(attachment: bloodhost.uikit.Obj, action: u64)
+    @objc("setClearColor:") fn set_clear_color(attachment: bloodhost.uikit.Obj, move color: Color)
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(buffer: bloodhost.uikit.Obj, pass: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+    @objc("setRenderPipelineState:") fn set_pipeline(encoder: bloodhost.uikit.Obj, pipeline: bloodhost.uikit.Obj)
+    @objc("setVertexBuffer:offset:atIndex:") fn set_vertex_buffer(encoder: bloodhost.uikit.Obj, buffer: bloodhost.uikit.Obj, offset: u64, index: u64)
+    @objc("setFragmentBuffer:offset:atIndex:") fn set_fragment_buffer(encoder: bloodhost.uikit.Obj, buffer: bloodhost.uikit.Obj, offset: u64, index: u64)
+    @objc("setFragmentTexture:atIndex:") fn set_fragment_texture(encoder: bloodhost.uikit.Obj, texture: bloodhost.uikit.Obj, index: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:")
+    fn draw(encoder: bloodhost.uikit.Obj, primitive: u64, start: u64, vertices: u64, instances: u64, first: u64)
+    @objc("endEncoding") fn end_encoding(encoder: bloodhost.uikit.Obj)
+    @objc("presentDrawable:") fn present(buffer: bloodhost.uikit.Obj, drawable: bloodhost.uikit.Obj)
+    @objc("commit") fn commit(buffer: bloodhost.uikit.Obj)
+    @objc("status") fn status(buffer: bloodhost.uikit.Obj) -> u64
+    @objc("error") fn error(buffer: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+    @objc("localizedDescription") fn description(error: bloodhost.uikit.Obj) -> bloodhost.uikit.Obj
+    @objc("UTF8String") fn utf8(string: bloodhost.uikit.Obj) -> Option<str>
+    @objc_block("once") fn on_completed(f: (bloodhost.uikit.Obj) -> ()) -> objc.OnceBlock<fn(bloodhost.uikit.Obj) -> ()>
+    @objc("addCompletedHandler:") fn add_completed(buffer: bloodhost.uikit.Obj, handler: objc.OnceBlock<fn(bloodhost.uikit.Obj) -> ()>)
+
+    @objc("newBufferWithLength:options:") fn new_buffer(device: bloodhost.uikit.Obj, length: u64, options: u64) -> Option<bloodhost.uikit.Obj>
+    @objc("contents") fn contents(buffer: bloodhost.uikit.Obj) -> Option<std.ffi.MutPtr<u8>>
+    fn copy_quads(to: std.ffi.MutPtr<u8>, @ptr from: [ui.engine.QuadInst], bytes: u64) -> u64 = "memcpy"
+    fn copy_clips(to: std.ffi.MutPtr<u8>, @ptr from: [ui.engine.ClipRect], bytes: u64) -> u64 = "memcpy"
+    fn copy_stamps(to: std.ffi.MutPtr<u8>, @ptr from: [bloodhost.letters.Stamp], bytes: u64) -> u64 = "memcpy"
+    fn copy_frame(to: std.ffi.MutPtr<u8>, @ptr from: [Frame], bytes: u64) -> u64 = "memcpy"
+
+    @objc_class("MTLTextureDescriptor") fn texture_class() -> bloodhost.uikit.Obj
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    fn texture_descriptor(class: bloodhost.uikit.Obj, format: u64, width: u64, height: u64, mipmapped: bool) -> bloodhost.uikit.Obj
+    @objc("newTextureWithDescriptor:") fn new_texture(device: bloodhost.uikit.Obj, descriptor: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    fn replace_region(texture: bloodhost.uikit.Obj, move area: Region, level: u64, @ptr bytes: [u8], row_bytes: u64)
+
+    @objc_class("MTLCompileOptions") fn compile_options_class() -> bloodhost.uikit.Obj
+    @objc("setFastMathEnabled:") fn set_fast_math(options: bloodhost.uikit.Obj, on: bool)
+    @objc("newLibraryWithSource:options:error:")
+    fn new_library(device: bloodhost.uikit.Obj, source: bloodhost.uikit.Obj, options: Option<bloodhost.uikit.Obj>, mut error: Option<bloodhost.uikit.Obj>) -> Option<bloodhost.uikit.Obj>
+    @objc("newFunctionWithName:") fn new_function(library: bloodhost.uikit.Obj, name: bloodhost.uikit.Obj) -> Option<bloodhost.uikit.Obj>
+    @objc_class("MTLRenderPipelineDescriptor") fn pipeline_class() -> bloodhost.uikit.Obj
+    @objc("setVertexFunction:") fn set_vertex_function(descriptor: bloodhost.uikit.Obj, function: bloodhost.uikit.Obj)
+    @objc("setFragmentFunction:") fn set_fragment_function(descriptor: bloodhost.uikit.Obj, function: bloodhost.uikit.Obj)
+    @objc("setBlendingEnabled:") fn set_blending(attachment: bloodhost.uikit.Obj, on: bool)
+    @objc("setSourceRGBBlendFactor:") fn set_source_rgb(attachment: bloodhost.uikit.Obj, factor: u64)
+    @objc("setSourceAlphaBlendFactor:") fn set_source_alpha(attachment: bloodhost.uikit.Obj, factor: u64)
+    @objc("setDestinationRGBBlendFactor:") fn set_destination_rgb(attachment: bloodhost.uikit.Obj, factor: u64)
+    @objc("setDestinationAlphaBlendFactor:") fn set_destination_alpha(attachment: bloodhost.uikit.Obj, factor: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:")
+    fn new_pipeline(device: bloodhost.uikit.Obj, descriptor: bloodhost.uikit.Obj, mut error: Option<bloodhost.uikit.Obj>) -> Option<bloodhost.uikit.Obj>
+
+    fn new_semaphore(value: i64) -> Option<Semaphore> = "dispatch_semaphore_create"
+    fn wait(semaphore: Semaphore, deadline: u64) -> i64 = "dispatch_semaphore_wait"
+    fn signal(semaphore: Semaphore) -> i64 = "dispatch_semaphore_signal"
+    fn release_semaphore(semaphore: Semaphore) = "dispatch_release"
+    fn deadline(base: u64, delta_ns: i64) -> u64 = "dispatch_time"
+}
+
+/// A renderer that draws into `layer`, or `.None`, with the reason logged, when that is impossible.
+pub fn create(layer: bloodhost.uikit.Obj, width: f64, height: f64, scale: f64) -> Option<Renderer> needs { Gpu, bloodhost.uikit.Kit, bloodtext.Core, std.Unsafe } {
+    if std.mem.size_of<ui.engine.QuadInst>() != QUAD_BYTES || std.mem.size_of<ui.engine.ClipRect>() != CLIP_BYTES
+        || std.mem.size_of<bloodhost.letters.Stamp>() != STAMP_BYTES || std.mem.size_of<Frame>() != FRAME_BYTES {
+        return give_up("the shaders and Blood disagree on a record's size")
+    }
+    let .Some(device) = Gpu.system_device() else { return give_up("there is no Metal device") }
+    let .Some((boxes, text)) = pipelines(device) else {
+        bloodhost.uikit.Kit.release(device)
+        return give_up("the pipelines cannot be built")
+    }
+    let .Some(queue) = Gpu.new_queue(device) else {
+        bloodhost.uikit.Kit.release(text)
+        bloodhost.uikit.Kit.release(boxes)
+        bloodhost.uikit.Kit.release(device)
+        return give_up("there is no command queue")
+    }
+    let state = State {
+        layer, device, queue, boxes, text, letters: bloodhost.letters.open()
+        slots: Vec.new(), next: 0, width, height, scale, reported: Vec.new(), named_family: false, failures: 0
+    }
+    for _ in 0..SLOTS {
+        let .Some(slot) = new_slot(device) else {
+            release_all(move state)
+            return give_up("there is no memory for its buffers")
+        }
+        state.slots.push(slot)
+    }
+    Gpu.set_device(layer, device)
+    Gpu.set_pixel_format(layer, BGRA8_SRGB)
+    Gpu.set_framebuffer_only(layer, true)
+    Gpu.set_opaque(layer, false)
+    if Gpu.new_color_space(bloodhost.uikit.constant<bloodhost.uikit.Obj>(Gpu.srgb_name())) is .Some(space) {
+        Gpu.set_color_space(layer, space)
+        Gpu.release_color_space(space)
+    }
+    Gpu.set_drawable_count(layer, SLOTS)
+    let r = Renderer { state: std.hot.box_new<State>(move state) }
+    resize(r, width, height, scale)
+    .Some(r)
+}
+
+priv fn give_up(why: str) -> Option<Renderer> needs { bloodhost.uikit.Kit } {
+    bloodhost.uikit.log("Blood Lights: cannot draw: $why")
+    .None
+}
+
+/// Sizes the drawables for a view of `width` by `height` points.
+pub fn resize(r: Renderer, width: f64, height: f64, scale: f64) needs { Gpu } {
+    let _ = std.hot.try_with_box_mut<State, ()>(r.state, { mut s =>
+        s.width = width
+        s.height = height
+        s.scale = scale
+        Gpu.set_contents_scale(s.layer, scale)
+        Gpu.set_drawable_size(s.layer, Size { w: width * scale, h: height * scale })
+    })
+}
+
+/// Waits for the frames in flight, with a limit, then releases everything.
+pub fn destroy(r: Renderer) needs { Gpu, bloodhost.uikit.Kit, bloodtext.Core } {
+    let .Some(state) = std.hot.try_box_into_inner<State>(r.state) else { return }
+    release_all(move state)
+}
+
+/// Releases what `s` owns. A slot the GPU does not finish in time is leaked, because the GPU and a late
+/// completion handler would still use it.
+priv fn release_all(move s: State) needs { Gpu, bloodhost.uikit.Kit, bloodtext.Core } {
+    for slot in s.slots {
+        if Gpu.wait(slot.free, Gpu.deadline(NOW, TEARDOWN_WAIT_NS)) != 0 {
+            bloodhost.uikit.log("Blood Lights: the GPU is still busy at teardown")
+            continue
+        }
+        // libdispatch refuses to free a semaphore whose value is below the one it was created with.
+        let _ = Gpu.signal(slot.free)
+        Gpu.release_semaphore(slot.free)
+        if slot.sent is .Some(buffer) { let _ = check(buffer) }
+        bloodhost.uikit.Kit.release(slot.quads.buffer)
+        bloodhost.uikit.Kit.release(slot.clips.buffer)
+        bloodhost.uikit.Kit.release(slot.stamps.buffer)
+        bloodhost.uikit.Kit.release(slot.frame.buffer)
+    }
+    bloodhost.uikit.Kit.release(s.text)
+    bloodhost.uikit.Kit.release(s.boxes)
+    bloodhost.uikit.Kit.release(s.queue)
+    bloodhost.uikit.Kit.release(s.device)
+    bloodhost.letters.close(move s.letters)
+}
+
+/// Whether a finished command buffer succeeded. Logs its failure, if it failed, and releases it.
+priv fn check(buffer: bloodhost.uikit.Obj) -> bool needs { Gpu, bloodhost.uikit.Kit } {
+    let ok = Gpu.status(buffer) == COMPLETED
+    if !ok { log_error("command buffer", Gpu.error(buffer)) }
+    bloodhost.uikit.Kit.release(buffer)
+    ok
+}
+
+priv fn new_slot(device: bloodhost.uikit.Obj) -> Option<Slot> needs { Gpu } {
+    // Out of memory at launch: the app cannot draw at all, so a partly made slot is not unwound.
+    let .Some(quads) = new_memory(device, BUFFER_BYTES) else { return .None }
+    let .Some(clips) = new_memory(device, BUFFER_BYTES) else { return .None }
+    let .Some(stamps) = new_memory(device, BUFFER_BYTES) else { return .None }
+    let .Some(frame) = new_memory(device, FRAME_BYTES) else { return .None }
+    let .Some(free) = Gpu.new_semaphore(1) else { return .None }
+    .Some(Slot { free, quads, clips, stamps, frame, sent: .None })
+}
+
+priv fn new_memory(device: bloodhost.uikit.Obj, bytes: u64) -> Option<Memory> needs { Gpu } {
+    let .Some(buffer) = Gpu.new_buffer(device, bytes, SHARED) else { return .None }
+    .Some(Memory { buffer, capacity: bytes })
+}
+
+/// `memory` if `bytes` fit in it, or else a larger one in its place. The GPU must be done with it.
+priv fn grown(device: bloodhost.uikit.Obj, memory: Memory, bytes: u64) -> Option<Memory> needs { Gpu, bloodhost.uikit.Kit } {
+    if bytes <= memory.capacity { return .Some(memory) }
+    let .Some(larger) = new_memory(device, bytes * 2) else { return .None }
+    bloodhost.uikit.Kit.release(memory.buffer)
+    .Some(larger)
+}
+
+/// Compiles the shaders and builds the pipelines for boxes and for text.
+priv fn pipelines(device: bloodhost.uikit.Obj) -> Option<(bloodhost.uikit.Obj, bloodhost.uikit.Obj)> needs { Gpu, bloodhost.uikit.Kit } {
+    let .Some(source) = bloodhost.uikit.new_text(std.bytes.of_str(bloodhost.shaders.SOURCE)) else { return .None }
+    let options = bloodhost.uikit.Kit.init(bloodhost.uikit.Kit.alloc(Gpu.compile_options_class()))
+    // As upstream: fast maths would let neighbouring boxes round a shared edge differently.
+    Gpu.set_fast_math(options, false)
+    let error: Option<bloodhost.uikit.Obj> = .None
+    let library = Gpu.new_library(device, source, .Some(options), mut error)
+    bloodhost.uikit.Kit.release(options)
+    bloodhost.uikit.Kit.release(source)
+    let .Some(lib) = library else {
+        log_error("shader compiler", error)
+        return .None
+    }
+    defer bloodhost.uikit.Kit.release(lib)
+    let .Some(boxes) = pipeline(device, lib, c"quad_vs", c"quad_fs") else { return .None }
+    let .Some(text) = pipeline(device, lib, c"text_vs", c"text_fs") else {
+        bloodhost.uikit.Kit.release(boxes)
+        return .None
+    }
+    .Some((boxes, text))
+}
+
+/// An owned pipeline that blends premultiplied colour over the drawable.
+priv fn pipeline(device: bloodhost.uikit.Obj, library: bloodhost.uikit.Obj, vertex: std.ffi.CStr, fragment: std.ffi.CStr) -> Option<bloodhost.uikit.Obj> needs { Gpu, bloodhost.uikit.Kit } {
+    let .Some(vs) = shader(library, vertex) else { return .None }
+    defer bloodhost.uikit.Kit.release(vs)
+    let .Some(fs) = shader(library, fragment) else { return .None }
+    defer bloodhost.uikit.Kit.release(fs)
+    let descriptor = bloodhost.uikit.Kit.init(bloodhost.uikit.Kit.alloc(Gpu.pipeline_class()))
+    defer bloodhost.uikit.Kit.release(descriptor)
+    Gpu.set_vertex_function(descriptor, vs)
+    Gpu.set_fragment_function(descriptor, fs)
+    let target = Gpu.attachment(Gpu.attachments(descriptor), 0)
+    Gpu.set_pixel_format(target, BGRA8_SRGB)
+    Gpu.set_blending(target, true)
+    Gpu.set_source_rgb(target, BLEND_ONE)
+    Gpu.set_source_alpha(target, BLEND_ONE)
+    Gpu.set_destination_rgb(target, BLEND_REST)
+    Gpu.set_destination_alpha(target, BLEND_REST)
+    let error: Option<bloodhost.uikit.Obj> = .None
+    let made = Gpu.new_pipeline(device, descriptor, mut error)
+    if made is .None { log_error("pipeline", error) }
+    made
+}
+
+/// An owned function from `library`.
+priv fn shader(library: bloodhost.uikit.Obj, name: std.ffi.CStr) -> Option<bloodhost.uikit.Obj> needs { Gpu, bloodhost.uikit.Kit } {
+    let text = bloodhost.uikit.new_string(name)
+    let function = Gpu.new_function(library, text)
+    bloodhost.uikit.Kit.release(text)
+    function
+}
+
+/// Draws and presents one frame. The slices are copied and may change afterwards. Returns false when the
+/// frame was dropped and has to be drawn again. A renderer that an error left locked cannot recover: that is
+/// logged, and answers true so that nobody tries again on every display refresh.
+pub fn render(
+    r: Renderer,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    icons: [ui.engine.IconRun],
+    runs: [ui.engine.TextRun],
+    text: [u8],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+) -> bool needs { Gpu, bloodhost.uikit.Kit, bloodtext.Core, std.Unsafe, objc.BlockRuntime, objc.AutoreleasePool } {
+    let drawn = std.hot.try_with_box_mut<State, bool>(r.state, { mut s =>
+        objc.with_autorelease_pool() {
+            let stand_ins = marks(mut s, quads, tris, icons, strokes, images, clips)
+            if s.named_family { report(mut s, "a font family", "is not supported; the system font is used") }
+            let stamps: Vec<bloodhost.letters.Stamp> = Vec.new()
+            let bitmaps: Vec<bloodhost.uikit.Obj> = Vec.new()
+            bloodhost.letters.begin_frame(mut s.letters)
+            for run in runs {
+                match bloodhost.letters.set(mut s.letters, s.device, run, text, s.scale.to_f32()) {
+                    .Blank => {}
+                    .Print { texture, stamp } => {
+                        stamps.push(stamp)
+                        bitmaps.push(texture)
+                    }
+                    .Refused { why } => {
+                        report(mut s, why, MAGENTA_NOTE)
+                        stand_ins.push(magenta(run.rect))
+                    }
+                }
+            }
+            if stand_ins.len() == 0 {
+                draw(mut s, quads, clips, stamps.view_of(), bitmaps.view_of())
+            } else {
+                let shown: Vec<ui.engine.QuadInst> = Vec.new()
+                for q in quads {
+                    if problem(q, clips.len) is .None { shown.push(q) }
+                }
+                for m in stand_ins { shown.push(m) }
+                draw(mut s, shown.view_of(), clips, stamps.view_of(), bitmaps.view_of())
+            }
+        }
+    })
+    if drawn is .None { bloodhost.uikit.log("Blood Lights: cannot draw: an earlier error locked the renderer") }
+    drawn ?? true
+}
+
+/// The width of `text` in points. Upstream's `weight` holds the face in its low byte. The game names no
+/// font family, so the system font is measured for one and the next frame logs it.
+///
+/// Upstream's layout calls this and `metrics` with a budget of no heap allocations, and allocating on the
+/// Blood heap there is a trap that locks the renderer.
+pub fn measure(r: Renderer, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 needs { bloodtext.Core, std.Unsafe, objc.AutoreleasePool } {
+    std.hot.try_with_box_mut<State, f32>(r.state, { mut s =>
+        if family.len > 0 { s.named_family = true }
+        objc.with_autorelease_pool() { bloodtext.measure(mut s.letters.fonts, text, size_pt, (weight & FACE_MASK).to_u32()) }
+    }) ?? 0.0
+}
+
+/// The vertical measures of a face's font. Like `measure`, it must not allocate.
+pub fn metrics(r: Renderer, size_pt: f32, face: u64) -> Option<bloodtext.Metrics> needs { bloodtext.Core, std.Unsafe, objc.AutoreleasePool } {
+    // As upstream: a slot out of range is the regular face.
+    let slot = if face <= FACE_MASK { face.to_u32() } else { 0 }
+    std.hot.try_with_box_mut<State, Option<bloodtext.Metrics>>(r.state, { mut s =>
+        objc.with_autorelease_pool() { bloodtext.metrics(mut s.letters.fonts, size_pt, slot) }
+    }) ?? .None
+}
+
+/// Copies the frame into the next slot, encodes it, and commits it. Each stamp has its bitmap at the same
+/// index in `bitmaps`. Returns false when the frame has to be drawn again.
+///
+/// That is also so when the slot's previous frame turns out to have failed on the GPU, but only for the first
+/// `MAX_FAILURES` such frames in a row. The failure shows when the slot is used again, `SLOTS` frames later: if
+/// one of the last frames before the game goes idle fails, nobody notices until the next frame.
+priv fn draw(
+    mut s: State,
+    quads: [ui.engine.QuadInst],
+    clips: [ui.engine.ClipRect],
+    stamps: [bloodhost.letters.Stamp],
+    bitmaps: [bloodhost.uikit.Obj],
+) -> bool needs { Gpu, bloodhost.uikit.Kit, objc.BlockRuntime } {
+    let at = s.next
+    let free = s.slots[at].free
+    if Gpu.wait(free, Gpu.deadline(NOW, FRAME_WAIT_NS)) != 0 { return false }
+    let again = false
+    if s.slots[at].sent is .Some(buffer) {
+        s.slots[at].sent = .None
+        s.failures = if check(buffer) { 0 } else { s.failures + 1 }
+        again = s.failures > 0 && s.failures <= MAX_FAILURES
+    }
+    let sent: Option<bloodhost.uikit.Obj> = if upload(mut s, at, quads, clips, stamps) { encode(s, at, quads.len, bitmaps) } else { .None }
+    s.slots[at].sent = sent
+    if sent is .None {
+        // Without a committed command buffer no handler will ever free the slot.
+        let _ = Gpu.signal(free)
+        return false
+    }
+    s.next = (at + 1) % SLOTS
+    !again
+}
+
+/// Copies boxes, clips and stamps into slot `at`. Returns false when there is no memory for them.
+priv fn upload(
+    mut s: State,
+    at: u64,
+    quads: [ui.engine.QuadInst],
+    clips: [ui.engine.ClipRect],
+    stamps: [bloodhost.letters.Stamp],
+) -> bool needs { Gpu, bloodhost.uikit.Kit } {
+    let .Some(q) = grown(s.device, s.slots[at].quads, quads.len * QUAD_BYTES) else { return false }
+    s.slots[at].quads = q
+    let .Some(c) = grown(s.device, s.slots[at].clips, clips.len * CLIP_BYTES) else { return false }
+    s.slots[at].clips = c
+    let .Some(t) = grown(s.device, s.slots[at].stamps, stamps.len * STAMP_BYTES) else { return false }
+    s.slots[at].stamps = t
+    let (.Some(quad_bytes), .Some(clip_bytes), .Some(stamp_bytes)) =
+        (Gpu.contents(q.buffer), Gpu.contents(c.buffer), Gpu.contents(t.buffer)) else { return false }
+    if quads.len > 0 { let _ = Gpu.copy_quads(quad_bytes, quads, quads.len * QUAD_BYTES) }
+    if clips.len > 0 { let _ = Gpu.copy_clips(clip_bytes, clips, clips.len * CLIP_BYTES) }
+    if stamps.len > 0 { let _ = Gpu.copy_stamps(stamp_bytes, stamps, stamps.len * STAMP_BYTES) }
+    true
+}
+
+/// Commits a frame of `count` boxes from slot `at`, then a stamp for each of `bitmaps`. Returns its command
+/// buffer, retained, or `.None` when nothing was committed.
+priv fn encode(s: State, at: u64, count: u64, bitmaps: [bloodhost.uikit.Obj]) -> Option<bloodhost.uikit.Obj> needs { Gpu, bloodhost.uikit.Kit, objc.BlockRuntime } {
+    let slot = s.slots[at]
+    let .Some(drawable) = Gpu.next_drawable(s.layer) else { return .None }
+    let .Some(buffer) = Gpu.command_buffer(s.queue) else { return .None }
+    let texture = Gpu.drawable_texture(drawable)
+    let .Some(frame_bytes) = Gpu.contents(slot.frame.buffer) else { return .None }
+    let frame = [Frame {
+        view_w: s.width.to_f32(), view_h: s.height.to_f32()
+        target_w: Gpu.texture_width(texture).to_f32(), target_h: Gpu.texture_height(texture).to_f32()
+        scale: s.scale.to_f32(), unused: 0.0
+    }]
+    let _ = Gpu.copy_frame(frame_bytes, frame, FRAME_BYTES)
+    let pass = Gpu.pass(Gpu.pass_class())
+    let target = Gpu.attachment(Gpu.attachments(pass), 0)
+    Gpu.set_texture(target, texture)
+    Gpu.set_load_action(target, LOAD_CLEAR)
+    Gpu.set_store_action(target, STORE)
+    Gpu.set_clear_color(target, TRANSPARENT)
+    let .Some(encoder) = Gpu.encoder(buffer, pass) else { return .None }
+    Gpu.set_vertex_buffer(encoder, slot.frame.buffer, 0, FRAME_AT)
+    Gpu.set_fragment_buffer(encoder, slot.frame.buffer, 0, FRAME_AT)
+    if count > 0 {
+        Gpu.set_pipeline(encoder, s.boxes)
+        Gpu.set_vertex_buffer(encoder, slot.quads.buffer, 0, SHAPES_AT)
+        Gpu.set_fragment_buffer(encoder, slot.quads.buffer, 0, SHAPES_AT)
+        Gpu.set_fragment_buffer(encoder, slot.clips.buffer, 0, CLIPS_AT)
+        Gpu.draw(encoder, TRIANGLES, 0, BOX_VERTICES, count, 0)
+    }
+    if bitmaps.len > 0 {
+        Gpu.set_pipeline(encoder, s.text)
+        Gpu.set_vertex_buffer(encoder, slot.stamps.buffer, 0, SHAPES_AT)
+        Gpu.set_fragment_buffer(encoder, slot.stamps.buffer, 0, SHAPES_AT)
+        for i in 0..bitmaps.len {
+            Gpu.set_fragment_texture(encoder, bitmaps[i], BITMAP_AT)
+            Gpu.draw(encoder, TRIANGLES, 0, BOX_VERTICES, 1, i)
+        }
+    }
+    Gpu.end_encoding(encoder)
+    Gpu.present(buffer, drawable)
+    let free = slot.free
+    let handler = Gpu.on_completed() { _ => let _ = Gpu.signal(free) }
+    Gpu.add_completed(buffer, handler)
+    objc.once_block_release(move handler)
+    Gpu.commit(buffer)
+    .Some(bloodhost.uikit.Kit.retain(buffer))
+}
+
+/// Why this renderer cannot draw `q`, or `.None` when it can.
+priv fn problem(q: ui.engine.QuadInst, clip_count: u64) -> Option<str> {
+    let shadow = q.shadow.to_array()
+    if q.kind != ui.engine.QUAD_RECT { return .Some("quad kind ${q.kind}") }
+    if shadow[0].to_f32() > SHADOW_BLUR_MIN && shadow[3].to_f32() > SHADOW_ALPHA_MIN { return .Some("quad shadow") }
+    if (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) != 0 { return .Some("quad draw band") }
+    let slot = q.flags >> CLIP_SLOT_SHIFT
+    let low = q.flags & 0xFF
+    if (low & DRAWN_FLAGS) != low { return .Some("quad flags $low") }
+    if (low & ui.engine.QUAD_CLIP_INDEX) == 0 {
+        if slot != 0 { return .Some("quad clip slot without its flag") }
+    } else if slot.to_u64() >= clip_count { return .Some("quad clip slot out of range") }
+    .None
+}
+
+/// The magenta boxes for everything this renderer cannot draw. Logs each kind once.
+priv fn marks(
+    mut s: State,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    icons: [ui.engine.IconRun],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+) -> Vec<ui.engine.QuadInst> needs { bloodhost.uikit.Kit } {
+    let out: Vec<ui.engine.QuadInst> = Vec.new()
+    let screen = std.simd.f32x4.from_array([0.0, 0.0, s.width.to_f32(), s.height.to_f32()])
+    for q in quads {
+        if problem(q, clips.len) is .Some(what) {
+            report(mut s, what, MAGENTA_NOTE)
+            out.push(magenta(q.rect))
+        }
+    }
+    for i in icons {
+        report(mut s, "icon", MAGENTA_NOTE)
+        out.push(magenta(i.rect))
+    }
+    for i in images {
+        report(mut s, "image", MAGENTA_NOTE)
+        out.push(magenta(i.rect))
+    }
+    if tris.len > 0 {
+        report(mut s, "triangle", MAGENTA_NOTE)
+        out.push(magenta(screen))
+    }
+    if strokes.len > 0 {
+        report(mut s, "stroke", MAGENTA_NOTE)
+        out.push(magenta(screen))
+    }
+    out
+}
+
+const MAGENTA_NOTE: str = "is not supported and is drawn magenta"
+
+/// An unclipped, opaque magenta box over `rect`.
+priv fn magenta(rect: simd<f32, 4>) -> ui.engine.QuadInst {
+    let none = std.simd.f16x4.from_array([0.0, 0.0, 0.0, 0.0])
+    ui.engine.QuadInst {
+        rect
+        clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        kind: ui.engine.QUAD_RECT
+        flags: 0
+        radii: none
+        border: none
+        fill: std.simd.f16x4.from_array([1.0, 0.0, 1.0, 1.0])
+        second_ink: none
+        shadow: none
+    }
+}
+
+/// Logs that `what` `note`, the first time only.
+priv fn report(mut s: State, what: str, note: str) needs { bloodhost.uikit.Kit } {
+    for r in s.reported {
+        if r == what { return }
+    }
+    s.reported.push(what.clone())
+    bloodhost.uikit.log("Blood Lights: $what $note")
+}
+
+priv fn log_error(what: str, error: Option<bloodhost.uikit.Obj>) needs { Gpu, bloodhost.uikit.Kit } {
+    let why = match error {
+        .Some(e) => Gpu.utf8(Gpu.description(e)) ?? "no description"
+        .None => "no error object"
+    }
+    bloodhost.uikit.log("Blood Lights: Metal $what failed: $why")
+}

@@ -1,0 +1,374 @@
+namespace bloodtext
+
+const REGULAR: u32 = 0
+const MEDIUM: u32 = 1
+const SEMIBOLD: u32 = 2
+const BOLD: u32 = 3
+const LEFT: u32 = 0
+const CENTER: u32 = 1
+const RIGHT: u32 = 2
+const CENTER_CAP: u32 = 5
+
+/// Widths and metrics may differ by this much, in points, from the values recorded below.
+const TOLERANCE: f32 = 0.001
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) <= TOLERANCE }
+
+/// A line drawn for a pen on a whole pixel.
+priv fn drawn(mut f: Fonts, text: [u8], size_pt: f32, face: u32, scale: f32) -> Line needs { Core, std.Unsafe } fails { std.NotFound } {
+    match move raster(mut f, text, quantise(size_pt), face, scale, 0.0) {
+        .Some(line) => line
+        .None => fail std.NotFound {}
+    }
+}
+
+/// An extent for `place`: 50 points wide unless `advance` says otherwise.
+priv fn extent_of(advance: f32, ink_x: f32, ink_w: f32) -> Extent {
+    Extent { advance, ink_x, ink_w, ascent: 10.0, descent: 2.0, cap: 7.0 }
+}
+
+priv fn pen(x: i32, y: i32, frac: f32) -> Option<Pen> { .Some(Pen { x, y, frac }) }
+
+// The values in the next two tests were read from upstream's own `metal_mac.m` on macOS 26.4 (25E246).
+// Another macOS version may ship a different San Francisco, and then they must be read again.
+test "widths equal upstream's" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        assert near(measure(mut f, b"Blood Lights", 34.0, BOLD), 196.728516)
+        assert near(measure(mut f, b"Turn every light off", 17.0, REGULAR), 143.030762)
+        assert near(measure(mut f, b"Lights out! Solved in 11 moves", 17.0, SEMIBOLD), 237.143417)
+        assert near(measure(mut f, b"Moves", 14.0, MEDIUM), 42.9941368)
+        assert near(measure(mut f, b"0", 40.0, BOLD), 26.6015625)
+        assert near(measure(mut f, b"7", 40.0, BOLD), 23.2519531)
+        assert near(measure(mut f, b"13", 40.0, BOLD), 45.1269531)
+        assert near(measure(mut f, b"128", 40.0, BOLD), 70.390625)
+        assert near(measure(mut f, b"128", 36.0, BOLD), 63.4570312)
+        assert near(measure(mut f, b"New game", 18.0, SEMIBOLD), 88.5820389)
+        close(move f)
+    }
+}
+
+test "metrics equal upstream's" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let want: [(f32, u32, f32, f32, f32); 5] = [
+            (34.0, BOLD, 32.8710938, 7.171875, 23.9560547),
+            (17.0, REGULAR, 16.4355469, 3.5859375, 11.9780273),
+            (14.0, MEDIUM, 13.5351562, 2.953125, 9.86425781),
+            (40.0, BOLD, 38.671875, 8.4375, 28.1835938),
+            (18.0, SEMIBOLD, 17.4023438, 3.796875, 12.6826172),
+        ]
+        for (size, face, ascent, descent, cap) in want {
+            let .Some(m) = metrics(mut f, size, face) else { fail std.NotFound {} }
+            assert near(m.ascent, ascent) && near(m.descent, descent) && near(m.cap_height, cap)
+            assert m.leading == 0.0
+        }
+        close(move f)
+    }
+}
+
+test "sizes are rounded to a sixteenth of a point" {
+    assert quantise(17.0) == 272
+    assert quantise(17.03) == 272 && quantise(17.04) == 273
+    assert quantise(0.001) == 1 && quantise(1.0e9) == 65535
+    assert quantise(0.0) == 0 && quantise(-3.0) == 0 && quantise(0.0 / 0.0) == 0 && quantise(1.0 / 0.0) == 0
+}
+
+test "each weight is a different font, and an unbound slot is regular" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let regular = measure(mut f, b"Moves", 17.0, REGULAR)
+        let light = measure(mut f, b"Moves", 17.0, FACE_LIGHT)
+        let medium = measure(mut f, b"Moves", 17.0, MEDIUM)
+        let semibold = measure(mut f, b"Moves", 17.0, SEMIBOLD)
+        let bold = measure(mut f, b"Moves", 17.0, BOLD)
+        assert light < regular && regular < medium && medium < semibold && semibold < bold
+        assert measure(mut f, b"Moves", 17.0, 7) == regular && measure(mut f, b"Moves", 17.0, 200) == regular
+        close(move f)
+    }
+}
+
+test "monospaced and tabular faces are refused" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        for face in [FACE_MONO, FACE_TABULAR_MONO] {
+            assert metrics(mut f, 17.0, face) is .None
+            assert measure(mut f, b"12", 17.0, face) == 0.0
+            assert extent(mut f, b"12", 272, face) is .None
+            assert raster(mut f, b"12", 272, face, 3.0, 0.0) is .None
+        }
+        close(move f)
+    }
+}
+
+test "a line's coverage fills its bitmap and stands on the baseline" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let l = drawn(mut f, b"H", 40.0, BOLD, 2.0)?
+        let .Some(m) = metrics(mut f, 40.0, BOLD) else { fail std.NotFound {} }
+        assert l.coverage.len() == l.width.to_u64() * l.height.to_u64()
+        let row = l.width.to_u64()
+        let first = l.height.to_u64()
+        let last: u64 = 0
+        for i in 0..l.coverage.len() {
+            if l.coverage[i] >= 128 {
+                first = std.num.min<u64>(first, i / row)
+                last = std.num.max<u64>(last, i / row)
+            }
+        }
+        // An H is as tall as the capitals, and has no descender.
+        let height = (last + 1 - first).to_f32()
+        assert std.f32.abs(height - m.cap_height * 2.0) <= 1.0
+        assert l.top + last.to_i32() + 1 == 0
+        close(move f)
+    }
+}
+
+test "drawing the same text again gives the same bytes" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let g = open()
+        let a = drawn(mut f, b"Lights out! Solved in 11 moves", 17.0, SEMIBOLD, 3.0)?
+        let _ = drawn(mut f, b"128", 40.0, BOLD, 3.0)?
+        let b = drawn(mut f, b"Lights out! Solved in 11 moves", 17.0, SEMIBOLD, 3.0)?
+        let c = drawn(mut g, b"Lights out! Solved in 11 moves", 17.0, SEMIBOLD, 3.0)?
+        assert a.width == b.width && a.left == b.left && a.top == b.top && a.coverage == b.coverage
+        assert a.width == c.width && a.left == c.left && a.top == c.top && a.coverage == c.coverage
+        close(move f)
+        close(move g)
+    }
+}
+
+test "input that cannot be drawn is refused" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let nan: f32 = 0.0 / 0.0
+        let infinite: f32 = 1.0 / 0.0
+        let broken: [[u8]; 5] = [b"", b"\xFF", b"ab\xC3", b"\xED\xA0\x80", b"\xF8\x88\x80\x80\x80"]
+        for text in broken {
+            assert raster(mut f, text, 272, REGULAR, 3.0, 0.0) is .None
+            assert extent(mut f, text, 272, REGULAR) is .None
+            assert measure(mut f, text, 17.0, REGULAR) == 0.0
+        }
+        for size in [nan, infinite, 0.0, -1.0] {
+            assert metrics(mut f, size, REGULAR) is .None
+            assert measure(mut f, b"a", size, REGULAR) == 0.0
+        }
+        for scale in [nan, infinite, 0.0, -2.0, 1.0e30] {
+            assert raster(mut f, b"a", 272, REGULAR, scale, 0.0) is .None
+        }
+        for frac in [nan, infinite, -0.1, 1.1] {
+            assert raster(mut f, b"a", 272, REGULAR, 3.0, frac) is .None
+        }
+        assert extent(mut f, b"a", 0, REGULAR) is .None && extent(mut f, b"a", 65536, REGULAR) is .None
+        assert raster(mut f, b"a", 0, REGULAR, 3.0, 0.0) is .None
+        assert raster(mut f, b"a", 65536, REGULAR, 3.0, 0.0) is .None
+        assert raster(mut f, b"a", std.u32.MAX, std.u32.MAX, 3.0, 0.0) is .None
+        // An emoji needs colour.
+        assert extent(mut f, b"\xF0\x9F\x92\xA1", 272, REGULAR) is .None
+        assert raster(mut f, b"\xF0\x9F\x92\xA1", 272, REGULAR, 3.0, 0.0) is .None
+        close(move f)
+    }
+}
+
+test "huge input is bounded" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        // Too many bytes, too wide, and too tall.
+        assert raster(mut f, Vec.filled<u8>(MAX_LINE_BYTES + 1, 'a'), 272, REGULAR, 3.0, 0.0) is .None
+        assert raster(mut f, Vec.filled<u8>(2000, 'a'), 272, REGULAR, 3.0, 0.0) is .None
+        assert raster(mut f, b"M", 65535, REGULAR, 3.0, 0.0) is .None
+        assert extent(mut f, Vec.filled<u8>(MAX_LINE_BYTES + 1, 'a'), 272, REGULAR) is .None
+        assert measure(mut f, Vec.filled<u8>(MAX_MEASURED_BYTES + 1, 'a'), 17.0, REGULAR) == 0.0
+        assert measure(mut f, Vec.filled<u8>(2000, 'a'), 17.0, REGULAR) > 10000.0
+        close(move f)
+    }
+}
+
+test "text without ink keeps its advance" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let l = drawn(mut f, b"  ", 17.0, REGULAR, 3.0)?
+        assert l.width == 0 && l.height == 0 && l.coverage.is_empty()
+        let .Some(e) = extent(mut f, b"  ", 272, REGULAR) else { fail std.NotFound {} }
+        assert e.advance == measure(mut f, b"  ", 17.0, REGULAR) && e.advance > 0.0 && e.ink_w == 0.0
+        close(move f)
+    }
+}
+
+test "a pen follows the alignment and keeps its fraction" {
+    let e = extent_of(50.0, 1.0, 40.0)
+    // The baseline is 5 + (20 + 10 - 2) / 2 = 19 points down.
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, LEFT, 4, 2.0) == pen(20, 38, 0.0)
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, CENTER, 4, 2.0) == pen(71, 38, 0.0)
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, RIGHT, 4, 2.0) == pen(122, 38, 0.0)
+    // 10.25 * 3 = 30.75, and 19.125 * 3 = 57.375.
+    assert place(e, [10.25, 5.125, 101.0, 20.0], 160, LEFT, 4, 3.0) == pen(30, 57, 0.75)
+    // Left of the screen the fraction still counts to the right.
+    assert place(e, [-0.25, 5.0, 101.0, 20.0], 160, LEFT, 4, 3.0) == pen(-1, 57, 0.25)
+    // The backdrop bits of `TextRun.align` change nothing.
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, CENTER + 32, 4, 2.0) == pen(71, 38, 0.0)
+}
+
+test "short cap-trimmed runs are centred on their ink" {
+    let e = extent_of(50.0, 3.0, 40.0)
+    // The baseline is (52 + 7) / 2 = 29.5 points down. Ink: (100 - 40) / 2 - 3 = 27. Advance: 25.
+    assert place(e, [0.0, 0.0, 100.0, 52.0], 160, CENTER_CAP, 16, 2.0) == pen(54, 59, 0.0)
+    assert place(e, [0.0, 0.0, 100.0, 52.0], 160, CENTER_CAP, 17, 2.0) == pen(50, 59, 0.0)
+    let inkless = extent_of(50.0, 0.0, 0.0)
+    assert place(inkless, [0.0, 0.0, 100.0, 52.0], 160, CENTER_CAP, 4, 2.0) == pen(50, 59, 0.0)
+}
+
+test "a pen's fraction moves glyphs over pixel edges" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let .Some(at_zero) = raster(mut f, b"128", 576, BOLD, 3.0, 0.0) else { fail std.NotFound {} }
+        let .Some(at_half) = raster(mut f, b"128", 576, BOLD, 3.0, 0.5) else { fail std.NotFound {} }
+        let .Some(at_one) = raster(mut f, b"128", 576, BOLD, 3.0, 1.0) else { fail std.NotFound {} }
+        assert at_zero.coverage != at_half.coverage
+        // A whole pixel moves the bitmap and leaves it as it was.
+        assert at_one.left == at_zero.left + 1 && at_one.coverage == at_zero.coverage
+        close(move f)
+    }
+}
+
+test "runs upstream would wrap, truncate or skip have no pen" {
+    let e = extent_of(50.0, 1.0, 40.0)
+    // At 10 points a run wraps when it is taller than 22.
+    assert place(e, [0.0, 0.0, 100.0, 22.0], 160, LEFT, 4, 2.0) is .Some(_)
+    assert place(e, [0.0, 0.0, 100.0, 22.1], 160, LEFT, 4, 2.0) is .None
+    // One point of overflow is allowed, and boxes up to 20 points wide never truncate.
+    assert place(e, [0.0, 0.0, 49.0, 20.0], 160, CENTER, 4, 2.0) == pen(0, 28, 0.0)
+    assert place(e, [0.0, 0.0, 48.9, 20.0], 160, CENTER, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 20.0, 20.0], 160, CENTER, 4, 2.0) is .Some(_)
+    assert place(e, [0.0, 0.0, 1.0, 20.0], 160, LEFT, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 100.0, 0.0], 160, LEFT, 4, 2.0) is .None
+    let nan: f32 = 0.0 / 0.0
+    assert place(e, [nan, 0.0, 100.0, 20.0], 160, LEFT, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 100.0, 20.0], 160, LEFT, 4, nan) is .None
+}
+
+test "a pen far off the screen is refused" {
+    let e = extent_of(50.0, 1.0, 40.0)
+    let limit: f32 = 1000000.0
+    // At scale 1 the baseline of a 20 point box is a few pixels below its top.
+    assert place(e, [limit, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [limit + 1.0, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
+    assert place(e, [-limit, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [-limit - 1.0, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
+    assert place(e, [0.0, limit - 100.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [0.0, limit, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
+    assert place(e, [0.0, -limit, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [0.0, -limit - 100.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
+    // The limit is in pixels.
+    assert place(e, [limit / 2.0, 0.0, 100.0, 20.0], 160, LEFT, 4, 3.0) is .None
+    // Past `i32`, and past `f32` once scaled.
+    for far: f32 in [3.0e9f32, 1.0e38, 3.0e38] {
+        for scale: f32 in [1.0f32, 3.0] {
+            assert place(e, [far, 0.0, 100.0, 20.0], 160, LEFT, 4, scale) is .None
+            assert place(e, [-far, 0.0, 100.0, 20.0], 160, CENTER, 4, scale) is .None
+            assert place(e, [0.0, far, 100.0, 20.0], 160, LEFT, 4, scale) is .None
+            assert place(e, [0.0, -far, 100.0, 20.0], 160, LEFT, 4, scale) is .None
+        }
+    }
+    assert place(e, [0.0, 0.0, 3.0e38, 20.0], 160, CENTER, 4, 3.0) is .None
+}
+
+/// FNV-1a over a placed line: its box on the screen, then its coverage.
+@overflow(wrap)
+priv fn fingerprint(p: Pen, l: Line) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for v in [p.x + l.left, p.y + l.top, l.width.to_i32(), l.height.to_i32()] {
+        h = (h ^ v.to_u32().to_u64()) * 0x100000001B3
+    }
+    for c in l.coverage { h = (h ^ c.to_u64()) * 0x100000001B3 }
+    h
+}
+
+/// The fingerprint of a line in a box of the app's: 20 points in, 10 down and 362 wide.
+priv fn placed(mut f: Fonts, text: [u8], size_pt: f32, face: u32, box_h: f32, align: u32, scale: f32) -> u64 needs { Core, std.Unsafe } fails { std.NotFound } {
+    let size = quantise(size_pt)
+    let .Some(e) = extent(mut f, text, size, face) else { fail std.NotFound {} }
+    let .Some(p) = place(e, [20.0, 10.0, 362.0, box_h], size, align, text.len(), scale) else { fail std.NotFound {} }
+    let .Some(l) = raster(mut f, text, size, face, scale, p.frac) else { fail std.NotFound {} }
+    fingerprint(p, l)
+}
+
+/// The macOS build the fingerprints below were recorded on: 26.4.
+const RECORDED_BUILD: str = "25E246"
+
+// The fingerprints were recorded from bitmaps that were pixel-equal to upstream's `metal_mac.m`. Fonts and
+// CoreGraphics change with macOS, so on any other build this test says that it was skipped and checks nothing. To record again, compare
+// with upstream first, then copy the values a failure prints.
+test "the app's centred text is pixel-equal to upstream's" {
+    provide { Core, std.Unsafe, std.sys.Host } {
+        let version = std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist")?
+        if !version.contains(RECORDED_BUILD) {
+            std.sys.Stdio.eprintln("skipped: the fingerprints are for macOS build $RECORDED_BUILD only")
+            return
+        }
+        let f = open()
+        assert placed(mut f, b"Blood Lights", 34.0, BOLD, 44.0, CENTER, 2.0)? == 0x190B30681451957F
+        assert placed(mut f, b"Turn every light off", 17.0, REGULAR, 24.0, CENTER, 2.0)? == 0x635EC07A9CEE0FAF
+        assert placed(mut f, b"Lights out! Solved in 11 moves", 17.0, SEMIBOLD, 24.0, CENTER, 2.0)? == 0x46038115FCD3C18C
+        assert placed(mut f, b"Moves", 14.0, MEDIUM, 18.0, CENTER, 2.0)? == 0xB9D8A3AC1F82C6CB
+        assert placed(mut f, b"0", 36.0, BOLD, 42.0, CENTER, 2.0)? == 0x89C85E8CB2FF5B9B
+        assert placed(mut f, b"7", 36.0, BOLD, 42.0, CENTER, 2.0)? == 0xC81AF799E53E9459
+        assert placed(mut f, b"13", 36.0, BOLD, 42.0, CENTER, 2.0)? == 0xEBA81D1FF0077E39
+        assert placed(mut f, b"128", 36.0, BOLD, 42.0, CENTER, 2.0)? == 0xE972D0C1BCEDD628
+        assert placed(mut f, b"New game", 18.0, SEMIBOLD, 52.0, CENTER_CAP, 2.0)? == 0xECD9A30935583652
+        assert placed(mut f, b"Blood Lights", 34.0, BOLD, 44.0, CENTER, 3.0)? == 0xB663152F116E152B
+        assert placed(mut f, b"Turn every light off", 17.0, REGULAR, 24.0, CENTER, 3.0)? == 0xE9E7C0FE01DE13D5
+        assert placed(mut f, b"Lights out! Solved in 11 moves", 17.0, SEMIBOLD, 24.0, CENTER, 3.0)? == 0xC8C065B072FFF3BB
+        assert placed(mut f, b"Moves", 14.0, MEDIUM, 18.0, CENTER, 3.0)? == 0xD1FFF61120AA95EA
+        assert placed(mut f, b"0", 36.0, BOLD, 42.0, CENTER, 3.0)? == 0x4E4DA15DBF99A3F2
+        assert placed(mut f, b"7", 36.0, BOLD, 42.0, CENTER, 3.0)? == 0xF1C7D7A33780C6B0
+        assert placed(mut f, b"13", 36.0, BOLD, 42.0, CENTER, 3.0)? == 0xB2FC9CB61819E8B9
+        assert placed(mut f, b"128", 36.0, BOLD, 42.0, CENTER, 3.0)? == 0x2401B9497D8FB6C8
+        assert placed(mut f, b"New game", 18.0, SEMIBOLD, 52.0, CENTER_CAP, 3.0)? == 0x602D4C86EA541B0C
+        close(move f)
+    }
+}
+
+/// Every path that makes CoreFoundation objects, including the refused ones.
+priv fn use_everything(mut f: Fonts, turn: u32) needs { Core, std.Unsafe } {
+    let _ = extent(mut f, b"New game", 288, SEMIBOLD)
+    let _ = raster(mut f, b"New game", 288, SEMIBOLD, 3.0, 0.5)
+    let _ = extent(mut f, b"\xF0\x9F\x92\xA1", 272, REGULAR)
+    let _ = raster(mut f, b"ab\xC3", 272, REGULAR, 3.0, 0.0)
+    let _ = raster(mut f, b"M", 65535, REGULAR, 3.0, 0.0)
+    let _ = measure(mut f, b"Moves", 14.0, MEDIUM)
+    // More sizes than the cache holds, so that it evicts.
+    let _ = metrics(mut f, 10.0 + (turn % 100).to_f32() * 0.0625, BOLD)
+}
+
+test "ten thousand turns leave no memory behind" {
+    provide { Core, std.Unsafe, objc.Runtime, objc.DarwinAutoreleasePool } {
+        let f = open()
+        // CoreText fills its own caches during the first few thousand turns. It also autoreleases some objects of
+        // its own, so each turn has a pool, as each frame does in the app.
+        for turn in 0..5000u32 { objc.with_autorelease_pool() { use_everything(mut f, turn) } }
+        let before = std.perf.rss_bytes() ?? 0
+        for turn in 0..10000u32 { objc.with_autorelease_pool() { use_everything(mut f, turn) } }
+        let after = std.perf.rss_bytes() ?? 0
+        // One leaked object per turn would be at least 10,000 times 32 bytes.
+        assert before > 0 && after < before + 262144
+        close(move f)
+    }
+}
+
+/// Upstream's layout measures text inside functions with this budget, where an allocation traps.
+@budget(max_heap_allocs: 0)
+priv fn measure_without_heap(mut f: Fonts, text: [u8]) -> f32 needs { Core, std.Unsafe } {
+    let ascent = if metrics(mut f, 17.0, 0) is .Some(m) { m.ascent } else { 0.0 }
+    ascent + measure(mut f, text, 17.0, 3)
+}
+
+test "measuring with new fonts allocates nothing on the Blood heap" {
+    provide { Core, std.Unsafe } {
+        let f = open()
+        let total = measure_without_heap(mut f, std.bytes.of_str("Moves"))
+        close(move f)
+        assert total > 17.0
+    }
+}

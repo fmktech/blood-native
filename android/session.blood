@@ -1,4 +1,4 @@
-/// What the C exports in `bloodapk` do. Each activity owns one boxed `Session`; Android only ever
+/// The game session `blooddroid` runs. Each activity owns one boxed `Session`; Android only ever
 /// holds its generation-tagged handle.
 namespace bloodandroid
 
@@ -14,15 +14,16 @@ pub fn open(snapshot: [u8]) -> u64 {
 
 pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Session>(handle) }
 
-/// Routes one Android event, presents a frame if one is due, and returns `ui.android.REQ_*` bits.
-pub fn event(handle: u64, ev: ui.engine.HostEvent, reduce_motion: bool) -> u32 needs { ui.WindowHost } {
+/// Routes one Android event, presents a frame on `host` if one is due, and returns
+/// `ui.android.REQ_*` bits.
+pub fn event(handle: u64, host: u64, ev: ui.engine.HostEvent, reduce_motion: bool) -> u32 needs { ui.WindowHost } {
     std.hot.try_with_box_mut<Session, u32>(handle, { mut s =>
         s.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
         s.model.observe(ev.t_ns)
         // `dirty` is cleared after every event, so here it means `observe` changed the game.
         if s.model.dirty { s.surface.inner.window.invalidate() }
         ui.android.route(mut s.surface.inner.window, mut s.model, ev)
-        s.surface.frame(s.model, handle)
+        s.surface.frame(s.model, host)
         let dirty = s.model.take_dirty()
         s.surface.requests(0, dirty)
     }) ?? 0

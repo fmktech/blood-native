@@ -16,14 +16,9 @@ pub const APP_NAME: str = "BloodLights"
 /// The Blood compiler release this project is pinned to.
 pub const BLOOD_VERSION: str = "0.0.25"
 
-/// The upstream Objective-C files that the host links against, relative to vendor/blood/pkg/ui.
-/// BloodViewController.m is the adapter that bridges the Blood app to UIKit.
-pub const HOST_SOURCES: [str; 2] = ["ios/BloodViewController.m", "mac/metal_mac.m"]
-
 /// Frameworks the host links against.
-pub const FRAMEWORKS: [str; 9] = [
-    "UIKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics",
-    "ImageIO", "UniformTypeIdentifiers", "CoreVideo", "IOSurface",
+pub const FRAMEWORKS: [str; 7] = [
+    "UIKit", "Foundation", "CoreFoundation", "Metal", "QuartzCore", "CoreText", "CoreGraphics",
 ]
 
 /// A platform the game is built for.
@@ -65,56 +60,33 @@ pub fn words(parts: [str]) -> Vec<str> {
     out
 }
 
-/// `a` followed by `b`, in one argv.
-pub fn joined(move a: Vec<str>, move b: Vec<str>) -> Vec<str> {
-    let mut_a = a
-    for p in b {
-        mut_a.push(p.clone())
-    }
-    mut_a
-}
-
 /// The shape of a step: label, cwd and argv.
 pub fn step(move label: str, move cwd: str, move argv: Vec<str>) -> Step {
     Step { label, cwd, argv }
 }
 
-/// The Blood library for the target: `blood build bloodhost --emit staticlib`, which also writes
-/// the header the Objective-C side includes.
+/// The Blood library for the target: `blood build bloodhost --emit staticlib`.
 pub fn blood_staticlib(blood: str, root: str, t: Target) -> Step {
     let argv = words([
         blood.clone(), "build", "bloodhost", "--emit", "staticlib", "--target", t.blood.clone(),
-        "--emit-header", "${t.out}/BloodApp.h", "-o", "${t.out}/libbloodapp.a",
+        "-o", "${t.out}/libbloodapp.a",
     ])
     step("Building the Blood static library for ${t.blood}", root.clone(), argv)
 }
 
-/// The sources of the upstream UI host, as paths under `ui`.
-pub fn host_sources(ui: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    for s in HOST_SOURCES {
-        out.push("${ui}/${s}")
-    }
-    out
-}
-
-/// Compiles the host sources and links them with the Blood library into the executable at
-/// `exe`. Run from the repository root.
-pub fn link_app(root: str, t: Target, ui: str, exe: str) -> Step {
-    let head = words([
-        "xcrun", "--sdk", t.sdk.clone(), "clang", "-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-target", t.clang.clone(), "-I", t.out.clone(), "-I", ui.clone(), "-I", "${ui}/ios", "-I", "${ui}/mac",
-        "-Wl,-e,_blood_app_main",
+/// Links the Blood library into the executable at `exe`. clang only drives the linker: it compiles nothing.
+pub fn link_app(root: str, t: Target, exe: str) -> Step {
+    let argv = words([
+        "xcrun", "--sdk", t.sdk.clone(), "clang", "-target", t.clang.clone(),
+        "-Wl,-e,_blood_app_main", "${t.out}/libbloodapp.a", "-lobjc",
     ])
-    let argv = joined(move head, host_sources(ui))
-    argv.push("${t.out}/libbloodapp.a")
     for f in FRAMEWORKS {
         argv.push("-framework")
         argv.push(f.clone())
     }
     argv.push("-o")
     argv.push(exe.clone())
-    step("Compiling the host and linking", root.clone(), argv)
+    step("Linking the app", root.clone(), argv)
 }
 
 /// `xcrun ARGS...`.

@@ -1,0 +1,265 @@
+/// Draws a frame: boxes in one instanced call, then each line of text from its own texture.
+///
+/// Colours blend as linear light, as on iOS and in upstream's Android host. Few devices offer a
+/// window that does so in OpenGL ES, so a frame is drawn on an sRGB texture, which every one can
+/// blend that way, and copied to the window.
+namespace blooddroid.draw
+
+const TEXTURE_2D: u32 = 0x0DE1
+const FRAMEBUFFER: u32 = 0x8D40
+const ARRAY_BUFFER: u32 = 0x8892
+const STREAM_DRAW: u32 = 0x88E0
+const TRIANGLES: u32 = 4
+const TRIANGLE_STRIP: u32 = 5
+const BLEND: u32 = 0x0BE2
+const ONE: u32 = 1
+const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+const COLOR_BUFFER_BIT: u32 = 0x4000
+const FLOAT: u32 = 0x1406
+const HALF_FLOAT: u32 = 0x140B
+const UNSIGNED_INT: u32 = 0x1405
+const UNSIGNED_BYTE: u32 = 0x1401
+const RGBA: u32 = 0x1908
+const RED: u32 = 0x1903
+const R8: i32 = 0x8229
+const UNPACK_ALIGNMENT: u32 = 0x0CF5
+const SRGB8_ALPHA8: i32 = 0x8C43
+const VERTEX_SHADER: u32 = 0x8B31
+const FRAGMENT_SHADER: u32 = 0x8B30
+const COMPILE_STATUS: u32 = 0x8B81
+const LINK_STATUS: u32 = 0x8B82
+const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5
+
+/// The size of `ui.engine.QuadInst`, and where its fields start.
+const QUAD_BYTES: i32 = 80
+const AT_META: u64 = 32
+const AT_RADII: u64 = 40
+const AT_BORDER: u64 = 48
+const AT_FILL: u64 = 56
+const AT_INK: u64 = 64
+
+/// Where the game sits on its window, in pixels, and how many pixels a dp has.
+@derive(Copy, Eq)
+pub struct Place {
+    pub window_w: i32
+    pub window_h: i32
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub scale: f32
+}
+
+/// A line of text on the graphics card. `used` says whether the current frame shows it.
+struct Word {
+    text: Vec<u8>
+    size: u16
+    face: u8
+    scale: f32
+    texture: u32
+    shape: bloodandroid.frame.Shape
+    metrics: bloodandroid.frame.Metrics
+    used: bool
+}
+
+pub struct Renderer {
+    target: blooddroid.gl.Target
+    box_program: u32
+    text_program: u32
+    copy_program: u32
+    quads: u32
+    scene: u32
+    scene_buffer: u32
+    scene_w: i32
+    scene_h: i32
+    words: Vec<Word>
+}
+
+bundle Graphics = { blooddroid.gl.Egl, blooddroid.gl.Gl, blooddroid.ndk.Ndk }
+
+pub fn open(window: blooddroid.ndk.Window) -> Option<Renderer> needs { Graphics } {
+    let target = blooddroid.gl.open(window) ?? return .None
+    let box_program = program(blooddroid.shaders.BOX_VERTEX, blooddroid.shaders.BOX_FRAGMENT)
+    let text_program = program(blooddroid.shaders.TEXT_VERTEX, blooddroid.shaders.TEXT_FRAGMENT)
+    let copy_program = program(blooddroid.shaders.COPY_VERTEX, blooddroid.shaders.COPY_FRAGMENT)
+    if box_program == 0 || text_program == 0 || copy_program == 0 {
+        blooddroid.gl.close(target)
+        return .None
+    }
+    let quads: u32 = 0
+    blooddroid.gl.Gl.gen_buffers(1, mut quads)
+    blooddroid.gl.Gl.bind_buffer(ARRAY_BUFFER, quads)
+    blooddroid.gl.Gl.attribute(0, 4, FLOAT, 0, QUAD_BYTES, 0)
+    blooddroid.gl.Gl.int_attribute(1, 2, UNSIGNED_INT, QUAD_BYTES, AT_META)
+    blooddroid.gl.Gl.attribute(2, 4, HALF_FLOAT, 0, QUAD_BYTES, AT_RADII)
+    blooddroid.gl.Gl.attribute(3, 4, HALF_FLOAT, 0, QUAD_BYTES, AT_BORDER)
+    blooddroid.gl.Gl.attribute(4, 4, HALF_FLOAT, 0, QUAD_BYTES, AT_FILL)
+    blooddroid.gl.Gl.attribute(5, 4, HALF_FLOAT, 0, QUAD_BYTES, AT_INK)
+    for at in 0..6u32 {
+        blooddroid.gl.Gl.enable_attribute(at)
+        blooddroid.gl.Gl.divisor(at, 1)
+    }
+    let scene_buffer: u32 = 0
+    blooddroid.gl.Gl.gen_framebuffers(1, mut scene_buffer)
+    blooddroid.gl.Gl.blend(ONE, ONE_MINUS_SRC_ALPHA)
+    // The rows of a picture follow each other without padding.
+    blooddroid.gl.Gl.pixel_store(UNPACK_ALIGNMENT, 1)
+    .Some(Renderer { target, box_program, text_program, copy_program, quads, scene: 0, scene_buffer, scene_w: 0, scene_h: 0, words: Vec.new() })
+}
+
+/// Destroying the context frees everything the renderer made on the graphics card.
+pub fn close(move r: Renderer) needs { Graphics } { blooddroid.gl.close(r.target) }
+
+/// A linked program, or 0 after logging why there is none.
+fn program(vertex: std.ffi.CStr, fragment: std.ffi.CStr) -> u32 needs { Graphics } {
+    let v = shader(VERTEX_SHADER, vertex)
+    let f = shader(FRAGMENT_SHADER, fragment)
+    let p = blooddroid.gl.Gl.create_program()
+    blooddroid.gl.Gl.attach(p, v)
+    blooddroid.gl.Gl.attach(p, f)
+    blooddroid.gl.Gl.link(p)
+    blooddroid.gl.Gl.delete_shader(v)
+    blooddroid.gl.Gl.delete_shader(f)
+    let ok: i32 = 0
+    blooddroid.gl.Gl.program_value(p, LINK_STATUS, mut ok)
+    if ok == 0 {
+        blooddroid.ndk.fault("a shader program did not link")
+        return 0
+    }
+    p
+}
+
+fn shader(kind: u32, source: std.ffi.CStr) -> u32 needs { Graphics } {
+    let s = blooddroid.gl.Gl.create_shader(kind)
+    blooddroid.gl.Gl.shader_source(s, 1, [source.as_ptr()], 0)
+    blooddroid.gl.Gl.compile(s)
+    let ok: i32 = 0
+    blooddroid.gl.Gl.shader_value(s, COMPILE_STATUS, mut ok)
+    if ok == 0 {
+        let log = Vec.filled<u8>(1024, 0)
+        let len: i32 = 0
+        blooddroid.gl.Gl.shader_log(s, 1024, mut len, mut log)
+        blooddroid.ndk.fault("a shader did not compile: ${std.text.from_utf8_lossy(log[0..len.to_u64()])}")
+    }
+    s
+}
+
+/// A texture that is read pixel by pixel.
+fn texture() -> u32 needs { Graphics } {
+    let t: u32 = 0
+    blooddroid.gl.Gl.gen_textures(1, mut t)
+    blooddroid.gl.Gl.bind_texture(TEXTURE_2D, t)
+    // GL_NEAREST for minifying and magnifying, GL_CLAMP_TO_EDGE for both axes.
+    for option in [(0x2801u32, 0x2600i32), (0x2800u32, 0x2600i32), (0x2802u32, 0x812Fi32), (0x2803u32, 0x812Fi32)] {
+        blooddroid.gl.Gl.texture_option(TEXTURE_2D, option.0, option.1)
+    }
+    t
+}
+
+/// Makes the sRGB texture the size of the window.
+fn resize_scene(mut r: Renderer, at: Place) needs { Graphics } {
+    if r.scene != 0 && r.scene_w == at.window_w && r.scene_h == at.window_h { return }
+    if r.scene != 0 { blooddroid.gl.Gl.delete_textures(1, [r.scene]) }
+    r.scene = texture()
+    r.scene_w = at.window_w
+    r.scene_h = at.window_h
+    blooddroid.gl.Gl.fill_texture(TEXTURE_2D, 0, SRGB8_ALPHA8, at.window_w, at.window_h, 0, RGBA, UNSIGNED_BYTE, .None)
+    blooddroid.gl.Gl.bind_framebuffer(FRAMEBUFFER, r.scene_buffer)
+    blooddroid.gl.Gl.attach_texture(FRAMEBUFFER, 0x8CE0, TEXTURE_2D, r.scene, 0)
+    let status = blooddroid.gl.Gl.framebuffer_status(FRAMEBUFFER)
+    if status != FRAMEBUFFER_COMPLETE { blooddroid.ndk.fault("the drawing texture is incomplete: $status") }
+}
+
+fn set_view(program: u32, at: Place) needs { Graphics } {
+    blooddroid.gl.Gl.use_program(program)
+    blooddroid.gl.Gl.set_vec4(blooddroid.gl.Gl.uniform(program, c"u_view"), at.x.to_f32(), at.y.to_f32(), at.window_w.to_f32(), at.window_h.to_f32())
+}
+
+/// Draws and shows one frame. `background` is a linear colour for the whole window. False when the
+/// window was lost.
+pub fn frame(
+    mut r: Renderer,
+    faces: [bloodandroid.font.Face],
+    at: Place,
+    background: [f32; 3],
+    quads: [ui.engine.QuadInst],
+    runs: [ui.engine.TextRun],
+    bytes: [u8],
+) -> bool needs { Graphics } {
+    if !blooddroid.gl.enter(r.target) { return false }
+    resize_scene(mut r, at)
+    blooddroid.gl.Gl.bind_framebuffer(FRAMEBUFFER, r.scene_buffer)
+    blooddroid.gl.Gl.viewport(0, 0, at.window_w, at.window_h)
+    blooddroid.gl.Gl.clear_color(background[0], background[1], background[2], 1.0)
+    blooddroid.gl.Gl.clear(COLOR_BUFFER_BIT)
+    blooddroid.gl.Gl.enable(BLEND)
+    if quads.len > 0 {
+        set_view(r.box_program, at)
+        blooddroid.gl.Gl.set_float(blooddroid.gl.Gl.uniform(r.box_program, c"u_scale"), at.scale)
+        blooddroid.gl.Gl.fill_quads(ARRAY_BUFFER, quads.len.to_i64() * QUAD_BYTES.to_i64(), quads, STREAM_DRAW)
+        blooddroid.gl.Gl.draw_instances(TRIANGLE_STRIP, 0, 4, quads.len.to_i32())
+    }
+    set_view(r.text_program, at)
+    let rect = blooddroid.gl.Gl.uniform(r.text_program, c"u_rect")
+    let ink = blooddroid.gl.Gl.uniform(r.text_program, c"u_ink")
+    for i in 0..r.words.len() { r.words[i].used = false }
+    for run in runs {
+        if !bloodandroid.frame.visible(run) { continue }
+        let word = find_word(mut r, faces, run, bytes, at.scale) ?? continue
+        let corner = bloodandroid.frame.place(run.rect.to_array(), run.align, r.words[word].shape, r.words[word].metrics, at.scale)
+        let c = ui.Color.from_rgb((run.rgba[0].to_u32() << 16) | (run.rgba[1].to_u32() << 8) | run.rgba[2].to_u32(), 1.0)
+        let a = run.rgba[3].to_f32() / 255.0
+        blooddroid.gl.Gl.bind_texture(TEXTURE_2D, r.words[word].texture)
+        blooddroid.gl.Gl.set_vec4(rect, (corner.0 + at.x).to_f32(), (corner.1 + at.y).to_f32(), r.words[word].shape.width.to_f32(), r.words[word].shape.height.to_f32())
+        blooddroid.gl.Gl.set_vec4(ink, c.r * a, c.g * a, c.b * a, a)
+        blooddroid.gl.Gl.draw(TRIANGLE_STRIP, 0, 4)
+    }
+    forget_words(mut r)
+
+    blooddroid.gl.Gl.bind_framebuffer(FRAMEBUFFER, 0)
+    blooddroid.gl.Gl.disable(BLEND)
+    blooddroid.gl.Gl.use_program(r.copy_program)
+    blooddroid.gl.Gl.bind_texture(TEXTURE_2D, r.scene)
+    blooddroid.gl.Gl.draw(TRIANGLES, 0, 3)
+    let error = blooddroid.gl.Gl.error()
+    if error != 0 { blooddroid.ndk.fault("OpenGL error $error") }
+    blooddroid.gl.present(r.target)
+}
+
+/// The index in `r.words` of the texture for `run`, painting it if no earlier frame has.
+fn find_word(mut r: Renderer, faces: [bloodandroid.font.Face], run: ui.engine.TextRun, bytes: [u8], scale: f32) -> Option<u64> needs { Graphics } {
+    let from = run.byte_off.to_u64()
+    let line = bytes[from..from + run.byte_len.to_u64()]
+    for i in 0..r.words.len() {
+        if r.words[i].size == run.size_milli && r.words[i].face == run.face && r.words[i].scale == scale && std.bytes.eq(r.words[i].text, line) {
+            r.words[i].used = true
+            return .Some(i)
+        }
+    }
+    let size = run.size_milli.to_f32() / 16.0
+    let face = bloodandroid.frame.face_at(run.face.to_u64()) ?? return .None
+    let picture = bloodandroid.font.paint(faces[face], line, size * scale) ?? return .None
+    let metrics = bloodandroid.font.metrics(faces[face], size)
+    let t = texture()
+    blooddroid.gl.Gl.fill_texture(TEXTURE_2D, 0, R8, picture.shape.width, picture.shape.height, 0, RED, UNSIGNED_BYTE, .Some(picture.pixels.view_of()))
+    r.words.push(Word { text: line.to_vec(), size: run.size_milli, face: run.face, scale, texture: t, shape: picture.shape, metrics, used: true })
+    .Some(r.words.len() - 1)
+}
+
+/// Deletes the textures this frame did not show, so old move counts do not pile up.
+fn forget_words(mut r: Renderer) needs { Graphics } {
+    let kept: Vec<Word> = Vec.new()
+    for word in move std.mem.take(mut r.words) {
+        if word.used { kept.push(move word) } else { blooddroid.gl.Gl.delete_textures(1, [word.texture]) }
+    }
+    r.words = move kept
+}
+
+/// Fills the window with magenta: something the host cannot draw was asked for.
+pub fn alarm(r: Renderer) needs { Graphics } {
+    if !blooddroid.gl.enter(r.target) { return }
+    blooddroid.gl.Gl.bind_framebuffer(FRAMEBUFFER, 0)
+    blooddroid.gl.Gl.clear_color(1.0, 0.0, 1.0, 1.0)
+    blooddroid.gl.Gl.clear(COLOR_BUFFER_BIT)
+    let _ = blooddroid.gl.present(r.target)
+}

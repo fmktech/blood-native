@@ -1,0 +1,106 @@
+/// Tests for the APK writer. `./run android-verify` adds Google's own tools and a device as judges.
+namespace bloodpack.pack_tests
+
+fn key() -> [u8; 32] {
+    let k: [u8; 32] = [7; 32]
+    k
+}
+
+fn u32_at(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+fn files() -> Vec<bloodpack.archive.Entry> {
+    let out: Vec<bloodpack.archive.Entry> = Vec.new()
+    out.push(bloodpack.archive.Entry { path: "a.xml", data: [1, 2, 3], align: 4 })
+    out.push(bloodpack.archive.Entry { path: "lib/b.so", data: Vec.filled<u8>(3000, 9), align: 16384 })
+    out
+}
+
+/// Where the bytes of the entry whose local header is at `header` start.
+fn data_at(data: [u8], header: u64) -> u64 {
+    header + 30 + (u32_at(data, header + 26) & 0xffff) + (u32_at(data, header + 26) >> 16)
+}
+
+test "upstream's zip reader gets the files back" {
+    let parts = bloodpack.archive.write(files())
+    let all = parts.entries.clone()
+    all.push_bytes(parts.directory.view_of())
+    all.push_bytes(parts.end.view_of())
+    let read = zip.Archive.from_bytes(all.view_of())?
+    assert read.entries().len == 2
+    assert read.bytes("a.xml", zip.Options.default())? == [1, 2, 3]
+    assert read.bytes("lib/b.so", zip.Options.default())? == Vec.filled<u8>(3000, 9)
+}
+
+test "every file starts on its boundary" {
+    let entries = bloodpack.archive.write(files()).entries
+    let first = data_at(entries.view_of(), 0)
+    assert first % 4 == 0
+    assert data_at(entries.view_of(), first + 3) == 16384
+}
+
+test "a signed APK still reads as a zip, and signing is repeatable" {
+    let once = bloodpack.sign.apk(bloodpack.archive.write(files()), key())?
+    assert once == bloodpack.sign.apk(bloodpack.archive.write(files()), key())?
+    let end = once.len() - 22
+    let directory = u32_at(once.view_of(), end + bloodpack.archive.END_OFFSET)
+    assert u32_at(once.view_of(), directory) == 0x0201_4b50
+    assert once.view_of()[directory - 16..directory] == std.bytes.of_str("APK Sig Block 42")
+    // Both copies of the block's size agree.
+    let size = u32_at(once.view_of(), directory - 24)
+    assert u32_at(once.view_of(), directory - 8 - size) == size
+}
+
+test "the digest covers the entries, the directory and the end" {
+    let whole = bloodpack.sign.digest(bloodpack.archive.write(files()))
+    for part in 0..3u64 {
+        let parts = bloodpack.archive.write(files())
+        if part == 0 { parts.entries.set(16384, 8) }
+        if part == 1 { parts.directory.set(10, 1) }
+        if part == 2 { parts.end.set(4, 1) }
+        assert bloodpack.sign.digest(parts) != whole
+    }
+}
+
+test "the digest of a file over one chunk hashes chunks separately" {
+    // One full chunk of zeros and one byte, then the two short parts: four chunks.
+    let zeros = std.bytes.Bytes.new()
+    zeros.resize(1_048_577, 0)
+    let parts = bloodpack.archive.Parts { entries: move zeros, directory: std.bytes.Bytes.from_vec([1]), end: std.bytes.Bytes.from_vec([2]) }
+    let top = std.bytes.Bytes.from_vec([0x5a, 4, 0, 0, 0])
+    let long = std.bytes.Bytes.from_vec([0xa5, 0, 0, 0x10, 0])
+    long.resize(5 + 1_048_576, 0)
+    top.push_bytes(std.crypto.sha256(long.view_of()))
+    for last in [0u8, 1, 2] { top.push_bytes(std.crypto.sha256([0xa5, 1, 0, 0, 0, last])) }
+    assert bloodpack.sign.digest(parts) == std.crypto.sha256(top.view_of())
+}
+
+test "a key gives one certificate, which upstream's strict parser accepts" {
+    let der = bloodpack.sign.certificate(key())?
+    assert der == bloodpack.sign.certificate(key())?
+    let _ = tls.Cert.parse(der.view_of())?
+}
+
+test "zero is not a key" {
+    let zero: [u8; 32] = [0; 32]
+    assert bloodpack.sign.usable(key()) && !bloodpack.sign.usable(zero)
+}
+
+test "attributes are written in the order of their ids" {
+    let root = bloodpack.axml.Element { name: "m", attrs: [
+        bloodpack.axml.Attr { name: "plain", id: 0, value: .Text { text: "é" } },
+        bloodpack.axml.Attr { name: "late", id: 0x0101_0010, value: .Bool { value: true } },
+        bloodpack.axml.Attr { name: "early", id: 0x0101_0003, value: .Int { value: 5 } },
+    ], children: Vec.new() }
+    let xml = bloodpack.axml.encode(root)
+    assert u32_at(xml.view_of(), 0) == 0x0008_0003 && u32_at(xml.view_of(), 4) == xml.len()
+    let pool = 8 + u32_at(xml.view_of(), 12)
+    // "late" and "early" are strings 0 and 1, and the resource map lists their ids.
+    assert u32_at(xml.view_of(), pool + 8) == 0x0101_0010 && u32_at(xml.view_of(), pool + 12) == 0x0101_0003
+    // The map (16 bytes), the namespace node (24) and the element's head (36) come first.
+    let attrs = pool + 16 + 24 + 36
+    assert u32_at(xml.view_of(), attrs + 4) == 1 && u32_at(xml.view_of(), attrs + 16) == 5
+    assert u32_at(xml.view_of(), attrs + 24) == 0 && u32_at(xml.view_of(), attrs + 36) == 0xffff_ffff
+    assert u32_at(xml.view_of(), attrs + 40) == 0xffff_ffff
+}

@@ -1,0 +1,186 @@
+/// Android's binary XML, as far as a manifest needs it: one namespace, no text nodes, no styles.
+/// Layout: AOSP `libs/androidfw/include/androidfw/ResourceTypes.h`.
+namespace bloodpack.axml
+
+/// A typed attribute value.
+pub enum Value {
+    Text { text: str }
+    Int { value: u32 }
+    Hex { value: u32 }
+    Bool { value: bool }
+    /// A resource of the system or the app, by id.
+    Ref { id: u32 }
+}
+
+/// `id` is the attribute's public resource id, by which Android finds it. 0 means a plain
+/// attribute outside the android namespace.
+pub struct Attr {
+    pub name: str,
+    pub id: u32,
+    pub value: Value,
+}
+
+pub struct Element {
+    pub name: str,
+    pub attrs: Vec<Attr>,
+    pub children: Vec<Element>,
+}
+
+const ANDROID_NS: str = "http://schemas.android.com/apk/res/android"
+const NONE: u32 = 0xffff_ffff
+
+const POOL: u16 = 0x0001
+const XML: u16 = 0x0003
+const START_NS: u16 = 0x0100
+const END_NS: u16 = 0x0101
+const START: u16 = 0x0102
+const END: u16 = 0x0103
+const RESOURCE_MAP: u16 = 0x0180
+
+/// The strings in the order they are written. The first `ids.len()` are attribute names, because
+/// the resource map gives ids by string index.
+struct Pool {
+    strings: Vec<str>,
+    ids: Vec<u32>,
+}
+
+fn at(pool: Pool, text: str) -> u32 {
+    for i in 0..pool.strings.len() {
+        if pool.strings[i] == text { return i.to_u32() }
+    }
+    NONE
+}
+
+fn intern(mut pool: Pool, text: str) {
+    if at(pool, text) == NONE { pool.strings.push(text.clone()) }
+}
+
+fn collect_ids(mut pool: Pool, e: Element) {
+    for a in e.attrs {
+        if a.id != 0 && at(pool, a.name) == NONE {
+            pool.strings.push(a.name.clone())
+            pool.ids.push(a.id)
+        }
+    }
+    for c in e.children { collect_ids(mut pool, c) }
+}
+
+fn collect_strings(mut pool: Pool, e: Element) {
+    intern(mut pool, e.name)
+    for a in e.attrs {
+        intern(mut pool, a.name)
+        if a.value is .Text { text } { intern(mut pool, text) }
+    }
+    for c in e.children { collect_strings(mut pool, c) }
+}
+
+/// A chunk's type, header size and total size.
+fn header(mut out: std.bytes.Bytes, kind: u16, head: u16, size: u64) {
+    out.push_u16_le(kind)
+    out.push_u16_le(head)
+    out.push_u32_le(size.to_u32())
+}
+
+fn push_pool(mut out: std.bytes.Bytes, pool: Pool) {
+    let data = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = Vec.new()
+    for s in pool.strings {
+        offsets.push(data.len().to_u32())
+        // A length of 0x8000 or more would need a second word; no manifest string is that long.
+        let units = std.utf16.utf8_to_utf16(s)
+        data.push_u16_le(units.len().to_u16())
+        for u in units { data.push_u16_le(u) }
+        data.push_u16_le(0)
+    }
+    while data.len() % 4 != 0 { data.push_byte(0) }
+    let start = 28 + 4 * offsets.len()
+    header(mut out, POOL, 28, start + data.len())
+    out.push_u32_le(offsets.len().to_u32())
+    out.push_u32_le(0)
+    // No flags: the strings are UTF-16.
+    out.push_u32_le(0)
+    out.push_u32_le(start.to_u32())
+    out.push_u32_le(0)
+    for o in offsets { out.push_u32_le(o) }
+    out.push_bytes(data.view_of())
+}
+
+/// The header every tree node starts with. Lines and comments are only for tools.
+fn node(mut out: std.bytes.Bytes, kind: u16, size: u64) {
+    header(mut out, kind, 16, size)
+    out.push_u32_le(1)
+    out.push_u32_le(NONE)
+}
+
+/// Android looks attributes up with one forward scan, so they must be in the order of their ids.
+/// Plain attributes come last.
+fn ordered(e: Element) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.new()
+    for i in 0..e.attrs.len() {
+        let id = if e.attrs[i].id == 0 { NONE } else { e.attrs[i].id }
+        keys.push((id.to_u64() << 32) | i)
+    }
+    keys.sort()
+    let order: Vec<u64> = Vec.new()
+    for k in keys { order.push(k & 0xffff_ffff) }
+    order
+}
+
+fn push_element(mut out: std.bytes.Bytes, pool: Pool, e: Element) {
+    node(mut out, START, 36 + 20 * e.attrs.len())
+    out.push_u32_le(NONE)
+    out.push_u32_le(at(pool, e.name))
+    out.push_u16_le(20)
+    out.push_u16_le(20)
+    out.push_u16_le(e.attrs.len().to_u16())
+    // No id, class or style attribute.
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    for i in ordered(e) {
+        let a = e.attrs[i]
+        let (raw, kind, data): (u32, u8, u32) = match a.value {
+            .Text { text } => (at(pool, text), 0x03, at(pool, text)),
+            .Int { value } => (NONE, 0x10, value),
+            .Hex { value } => (NONE, 0x11, value),
+            .Bool { value } => (NONE, 0x12, if value { NONE } else { 0 }),
+            .Ref { id } => (NONE, 0x01, id),
+        }
+        out.push_u32_le(if a.id == 0 { NONE } else { at(pool, ANDROID_NS) })
+        out.push_u32_le(at(pool, a.name))
+        out.push_u32_le(raw)
+        out.push_u16_le(8)
+        out.push_byte(0)
+        out.push_byte(kind)
+        out.push_u32_le(data)
+    }
+    for c in e.children { push_element(mut out, pool, c) }
+    node(mut out, END, 24)
+    out.push_u32_le(NONE)
+    out.push_u32_le(at(pool, e.name))
+}
+
+/// `root` as a binary XML file.
+pub fn encode(root: Element) -> Vec<u8> {
+    let pool = Pool { strings: Vec.new(), ids: Vec.new() }
+    collect_ids(mut pool, root)
+    intern(mut pool, "android")
+    intern(mut pool, ANDROID_NS)
+    collect_strings(mut pool, root)
+
+    let body = std.bytes.Bytes.new()
+    push_pool(mut body, pool)
+    header(mut body, RESOURCE_MAP, 8, 8 + 4 * pool.ids.len())
+    for id in pool.ids { body.push_u32_le(id) }
+    for kind in [START_NS, END_NS] {
+        if kind == END_NS { push_element(mut body, pool, root) }
+        node(mut body, kind, 24)
+        body.push_u32_le(at(pool, "android"))
+        body.push_u32_le(at(pool, ANDROID_NS))
+    }
+
+    let out = std.bytes.Bytes.new()
+    header(mut out, XML, 8, 8 + body.len())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}

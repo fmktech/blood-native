@@ -2,6 +2,8 @@
 namespace bloodtools.web
 
 pub const PORT: str = "8737"
+/// Only used for its `wasm-ld`, and only when it is installed.
+const NDK: str = "29.0.14206865"
 
 /// Upstream files the page loads, relative to vendor/blood/pkg/ui, and their names next to it.
 pub const HOST_FILES: [(str, str); 7] = [
@@ -18,9 +20,10 @@ pub fn module_argv(blood: str, llvm: str, out: str) -> Vec<str> {
         argv.push("BLOOD_CC=$llvm/clang")
         argv.push("BLOOD_WASM_LD=$llvm/wasm-ld")
     }
-    bloodtools.plan.joined(move argv, bloodtools.plan.words([
-        blood.clone(), "build", "bloodweb.main", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", "$out/surface.wasm",
-    ]))
+    for word in [blood.clone(), "build", "bloodweb.main", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", "$out/surface.wasm"] {
+        argv.push(word.clone())
+    }
+    argv
 }
 
 /// The NDK's LLVM on Linux when it is installed, unless the caller chose a linker.
@@ -28,8 +31,23 @@ fn find_llvm() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError 
     if std.sys.Env.var("BLOOD_WASM_LD") is .Some(_) { return "" }
     let home = std.sys.Env.var("HOME") ?? ""
     let sdk = std.sys.Env.var("ANDROID_HOME") ?? "$home/Android/Sdk"
-    let dir = "$sdk/ndk/${bloodtools.android.NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    let dir = "$sdk/ndk/${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
     if std.sys.Fs.exists("$dir/wasm-ld")? { dir } else { "" }
+}
+
+/// The upstream sources that hold the browser host, cloned into `vendor/blood` when missing.
+fn require_vendor(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
+    let ui = "$root/vendor/blood/pkg/ui"
+    let marker = "$ui/web/js/host.js"
+    if std.sys.Fs.exists(marker)? { return ui }
+    if std.sys.Fs.exists("$root/vendor/blood")? {
+        fail bloodtools.Failed { message: "vendor/blood is incomplete (no $marker). Delete it and run again" }
+    }
+    bloodtools.say("==> Cloning Blood v${bloodtools.plan.BLOOD_VERSION} sources\n")?
+    bloodtools.run_step("cloning Blood", root, ["git", "clone", "--quiet", "--depth", "1", "--branch", "v${bloodtools.plan.BLOOD_VERSION}",
+        "https://github.com/anomalyco/blood", "$root/vendor/blood"], "")?
+    if !std.sys.Fs.exists(marker)? { fail bloodtools.Failed { message: "vendor/blood is incomplete after cloning" } }
+    ui
 }
 
 pub fn usage() -> str {
@@ -42,7 +60,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     let root = bloodtools.root()?
     let blood = bloodtools.blood_path()?
     bloodtools.require_blood(blood)?
-    let ui = bloodtools.require_vendor(root)?
+    let ui = require_vendor(root)?
     let out = "$root/build/web"
     std.sys.Fs.make_dir_all(out)?
     bloodtools.run_step("building the module", root, module_argv(blood, find_llvm()?, out), "")?

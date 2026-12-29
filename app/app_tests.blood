@@ -1,5 +1,4 @@
-/// Drives the real `bloodlights.Model` through `ui.ios.Surface`, the way the iOS host does, with
-/// no window: layout, taps, wins, accessibility and the toggle animation.
+/// Drives the real `bloodlights.Model` through `ui.ios.Surface`, with no window or iOS host: layout, taps, wins, accessibility and the toggle animation.
 namespace bloodlights.app_tests
 
 const FRAME_NS: u64 = 16_666_667

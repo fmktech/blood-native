@@ -1,0 +1,90 @@
+/// What the Android host can draw, and where a line of text lands. No Android calls here, so it is
+/// tested on a computer.
+namespace bloodandroid.frame
+
+/// How many fonts the app has.
+pub const FACES: u64 = 4
+
+/// Which of the app's fonts a face is: regular, medium, semibold or bold. `.None` is one it lacks.
+pub fn face_at(face: u64) -> Option<u64> {
+    if face == ui.FACE_REGULAR.to_u64() { return .Some(0) }
+    if face == ui.FACE_MEDIUM.to_u64() { return .Some(1) }
+    if face == ui.FACE_SEMIBOLD.to_u64() { return .Some(2) }
+    if face == ui.FACE_BOLD.to_u64() { return .Some(3) }
+    .None
+}
+
+/// A line of text once painted, in pixels: its size, where the pen starts in it, and how far the
+/// pen moves.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub width: i32
+    pub height: i32
+    pub left: i32
+    pub baseline: i32
+    pub advance: f32
+}
+
+/// Font metrics in dp, all positive.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub ascent: f32
+    pub descent: f32
+    pub leading: f32
+    pub cap: f32
+}
+
+/// Moves a baseline or a left edge that lies on a pixel boundary off it, so rounding errors do not
+/// flip it.
+const SNAP: f32 = 0.002
+
+/// The top left corner of a painted line in whole pixels, before the insets: the baseline rests on
+/// a pixel, as upstream's host places it.
+pub fn place(rect: [f32; 4], align: u8, shape: Shape, metrics: Metrics, scale: f32) -> (i32, i32) {
+    let drop = if (align & ui.engine.RUN_TRIM_CAP) != 0 && metrics.cap > 0.0 { metrics.cap } else { metrics.ascent - metrics.descent }
+    let baseline = ((rect[1] + (rect[3] + drop) * 0.5) * scale + SNAP).round()
+    let spare = std.num.max<f32>(rect[2] - shape.advance / scale, 0.0)
+    let side = align & 3
+    let shift = if side == 1 { spare * 0.5 } else if side == 2 { spare } else { 0.0 }
+    let x = ((rect[0] + shift) * scale + SNAP).floor()
+    (x.to_i32() + shape.left, baseline.to_i32() - shape.baseline)
+}
+
+/// Whether text in this colour can be seen. The game's cells carry their names in clear ink.
+pub fn visible(run: ui.engine.TextRun) -> bool { run.rgba[3] != 0 && run.byte_len != 0 }
+
+fn clipped(clip: simd<f32, 4>) -> bool {
+    for c in clip.to_array() { if c != 0.0 { return true } }
+    false
+}
+
+/// Why the host cannot draw this box, or `.None`.
+pub fn refuse_box(q: ui.engine.QuadInst) -> Option<str> {
+    if q.kind != ui.engine.QUAD_RECT { return .Some("a box of kind ${q.kind}") }
+    let known = ui.engine.QUAD_SQUIRCLE | ui.engine.QUAD_DRAW_BAND_MASK
+    if (q.flags & ~known) != 0 { return .Some("a box with flags ${q.flags}") }
+    if clipped(q.clip) { return .Some("a clipped box") }
+    let shadow = q.shadow.to_array()
+    if shadow[0].to_f32() > 0.01 && shadow[3].to_f32() > 0.001 { return .Some("a shadow") }
+    .None
+}
+
+/// Why the host cannot draw this visible line of text, or `.None`.
+pub fn refuse_text(r: ui.engine.TextRun, bytes: u64) -> Option<str> {
+    if face_at(r.face.to_u64()) is .None { return .Some("text in face ${r.face}") }
+    if r.byte_off.to_u64() + r.byte_len.to_u64() > bytes { return .Some("text outside the frame's bytes") }
+    let shift = r.shift.to_array()
+    if shift[0] != 0.0 || shift[1] != 0.0 || r.fade_y != 0.0 { return .Some("moving or fading text") }
+    let known = 3 | ui.engine.RUN_TRIM_CAP | ui.engine.RUN_ON_LIGHT | ui.engine.RUN_ON_DARK
+    if (r.align & ~known) != 0 { return .Some("text with alignment bits ${r.align}") }
+    if clipped(r.clip) { return .Some("clipped text") }
+    .None
+}
+
+/// Why the host cannot draw this frame, or `.None`. `others` counts what it never draws, by name.
+pub fn refuse(quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], bytes: u64, others: [(u64, str)]) -> Option<str> {
+    for other in others { if other.0 != 0 { return .Some(other.1.clone()) } }
+    for q in quads { if refuse_box(q) is .Some(why) { return .Some(why) } }
+    for r in runs { if visible(r) && refuse_text(r, bytes) is .Some(why) { return .Some(why) } }
+    .None
+}

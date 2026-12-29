@@ -1,0 +1,542 @@
+/// A linker for one case: it turns a single arm64 object into a shared library Android loads.
+/// The object must be built with `-code-model=tiny -relocation-model=pic`, so every address is
+/// within 1 MB of the code that uses it. That also avoids `adrp`, whose bug in the Cortex-A53
+/// (erratum 843419) other linkers have to patch around.
+namespace bloodpack.elf
+
+pub struct Refused { message: str }
+
+/// A system library and the names that may be taken from it.
+pub struct Library {
+    pub name: str,
+    pub names: Vec<str>,
+}
+
+/// The largest page Android uses.
+const PAGE: u64 = 16384
+const HEADER: u64 = 64
+const PROGRAM: u64 = 56
+const PROGRAMS: u64 = 6
+const SECTION: u64 = 64
+const SYMBOL: u64 = 24
+const RELA: u64 = 24
+/// `ldr x16, slot` and `br x16`.
+const STUB: u64 = 8
+
+/// Section types and flags.
+const RELOCATIONS: u32 = 4
+const NOBITS: u32 = 8
+const INIT_ARRAY: u32 = 14
+const FINI_ARRAY: u32 = 15
+const WRITE: u64 = 1
+const ALLOC: u64 = 2
+const TLS: u64 = 0x400
+
+/// Relocations the object may hold. The dynamic linker also knows ABS64.
+const ABS64: u32 = 257
+const PREL32: u32 = 261
+const LD_PREL_LO19: u32 = 273
+const ADR_PREL_LO21: u32 = 274
+const JUMP26: u32 = 282
+const CALL26: u32 = 283
+const GOT_LD_PREL19: u32 = 309
+/// Relocations left for the dynamic linker.
+const GLOB_DAT: u32 = 1025
+const RELATIVE: u32 = 1027
+
+fn refuse(message: str) -> () fails { Refused } { fail Refused { message: message.clone() } }
+
+/// `count` bytes at `at`, little-endian.
+fn read(data: [u8], at: u64, count: u64) -> u64 fails { Refused } {
+    if at > data.len() || count > data.len() - at { refuse("the object ends too early")? }
+    let out: u64 = 0
+    for i in 0..count { out |= data[at + i].to_u64() << (8 * i) }
+    out
+}
+
+fn text_at(data: [u8], at: u64) -> str fails { Refused } {
+    let end = at
+    while read(data, end, 1)? != 0 { end += 1 }
+    try { std.bytes.Bytes.from_vec(data[at..end].to_vec()).into_str()? } catch {
+        std.Malformed { .. } => fail Refused { message: "a name in the object is not UTF-8" },
+    }
+}
+
+fn aligned(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// The three parts of the library, by what the loader lets the app do with them.
+@derive(Copy, Eq)
+enum Part {
+    /// Read and run.
+    Code,
+    /// Written by the loader, then read only.
+    Fixed,
+    /// Read and write.
+    Data,
+}
+
+struct Section {
+    name: str,
+    kind: u32,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    link: u64,
+    info: u64,
+    align: u64,
+    part: Part,
+    /// Where it ends up. Zero for sections that are not loaded.
+    address: u64,
+}
+
+struct Symbol {
+    name: str,
+    /// Its section, or 0 when another library has it.
+    section: u64,
+    value: u64,
+    weak: bool,
+    /// Its place among the imports, the address slots and the call stubs.
+    import_at: Option<u64>,
+    slot: Option<u64>,
+    stub: Option<u64>,
+}
+
+struct Reloc {
+    /// The section and offset it changes.
+    section: u64,
+    offset: u64,
+    kind: u32,
+    symbol: u64,
+    addend: u64,
+}
+
+struct Object {
+    sections: Vec<Section>,
+    symbols: Vec<Symbol>,
+    relocs: Vec<Reloc>,
+}
+
+fn part_of(name: str, kind: u32, flags: u64) -> Part {
+    if flags & WRITE == 0 { return .Code }
+    if kind == INIT_ARRAY || kind == FINI_ARRAY || name.starts_with(".data.rel.ro") { return .Fixed }
+    .Data
+}
+
+fn parse(data: [u8]) -> Object fails { Refused } {
+    // 64-bit, little-endian; a relocatable file; for arm64.
+    if read(data, 0, 4)? != 0x464c_457f || read(data, 4, 2)? != 0x0102 || read(data, 16, 4)? != 0x00b7_0001 {
+        refuse("not an arm64 object")?
+    }
+    let table = read(data, 40, 8)?
+    let count = read(data, 60, 2)?
+    let names = read(data, table + read(data, 62, 2)? * SECTION + 24, 8)?
+    let sections: Vec<Section> = Vec.new()
+    for i in 0..count {
+        let at = table + i * SECTION
+        let name = text_at(data, names + read(data, at, 4)?)?
+        let kind = read(data, at + 4, 4)?.to_u32()
+        let flags = read(data, at + 8, 8)?
+        if flags & TLS != 0 { refuse("$name: the object must emulate thread-local storage")? }
+        let align = read(data, at + 48, 8)?
+        if align > PAGE { refuse("$name needs too large an alignment")? }
+        let part = part_of(name, kind, flags)
+        sections.push(Section {
+            name, kind, flags, offset: read(data, at + 24, 8)?, size: read(data, at + 32, 8)?,
+            link: read(data, at + 40, 4)?, info: read(data, at + 44, 4)?,
+            align: if align == 0 { 1 } else { align }, part, address: 0,
+        })
+    }
+
+    let symbols: Vec<Symbol> = Vec.new()
+    let relocs: Vec<Reloc> = Vec.new()
+    for i in 0..count {
+        let kind = sections[i].kind
+        let from = sections[i].offset
+        // The symbol table.
+        if kind == 2 {
+            let strings = sections[sections[i].link].offset
+            for n in 0..sections[i].size / SYMBOL {
+                let at = from + n * SYMBOL
+                let name = text_at(data, strings + read(data, at, 4)?)?
+                let section = read(data, at + 6, 2)?
+                // Source file names carry 0xfff1; nothing refers to them.
+                if section >= count && section != 0xfff1 { refuse("$name has no section")? }
+                symbols.push(Symbol {
+                    name, section, value: read(data, at + 8, 8)?, weak: read(data, at + 4, 1)? >> 4 == 2,
+                    import_at: .None, slot: .None, stub: .None,
+                })
+            }
+        }
+        if kind == RELOCATIONS && sections[sections[i].info].flags & ALLOC != 0 {
+            for n in 0..sections[i].size / RELA {
+                let at = from + n * RELA
+                relocs.push(Reloc {
+                    section: sections[i].info, offset: read(data, at, 8)?, kind: read(data, at + 8, 4)?.to_u32(),
+                    symbol: read(data, at + 12, 4)?, addend: read(data, at + 16, 8)?,
+                })
+            }
+        }
+    }
+    for r in relocs {
+        if r.symbol >= symbols.len() || symbols[r.symbol].section >= count { refuse("a relocation names no symbol")? }
+    }
+    Object { sections: move sections, symbols: move symbols, relocs: move relocs }
+}
+
+/// Adds a name to a string table and returns where it is.
+fn add(mut strings: std.bytes.Bytes, name: str) -> u64 {
+    let at = strings.len()
+    strings.push_str(name)
+    strings.push_byte(0)
+    at
+}
+
+/// The hash the loader looks names up by.
+pub fn hash(name: str) -> u32 {
+    let h: u32 = 0
+    for c in std.bytes.of_str(name).view_of() {
+        h = ((h & 0x0fff_ffff) << 4) + c.to_u32()
+        h = (h ^ ((h >> 28) << 4)) & 0x0fff_ffff
+    }
+    h
+}
+
+/// A run of bytes in the library: where the loader puts it, and where it is in the file.
+@derive(Copy)
+struct Span {
+    address: u64,
+    offset: u64,
+    size: u64,
+}
+
+fn Span.end(s: Span) -> u64 { s.address + s.size }
+
+/// The first address after `before` that is on a new page and matches the file offset `offset`.
+fn next_page(before: u64, offset: u64) -> u64 { aligned(before, PAGE) + offset % PAGE }
+
+/// Where an address is in the file. The first part has equal addresses and offsets.
+fn offset_of(fixed: Span, variables: Span, address: u64) -> u64 {
+    if address >= variables.address { return address - variables.address + variables.offset }
+    if address >= fixed.address { return address - fixed.address + fixed.offset }
+    address
+}
+
+/// `to - from` as a two's complement number, refused when it does not fit in `bits` bits.
+fn distance(from: u64, to: u64, bits: u64, what: str) -> u64 fails { Refused } {
+    let d = to.wrapping_sub(from)
+    let half = 1u64 << (bits - 1)
+    if d.wrapping_add(half) >= half * 2 { refuse("$what is too far away; the library must stay under 1 MB")? }
+    d
+}
+
+fn put_program(mut out: std.bytes.Bytes, index: u64, kind: u32, flags: u32, at: Span, memory: u64, align: u64) {
+    let p = HEADER + index * PROGRAM
+    out.put_u32_le(p, kind)
+    out.put_u32_le(p + 4, flags)
+    out.put_u64_le(p + 8, at.offset)
+    out.put_u64_le(p + 16, at.address)
+    out.put_u64_le(p + 24, at.address)
+    out.put_u64_le(p + 32, at.size)
+    out.put_u64_le(p + 40, memory)
+    out.put_u64_le(p + 48, align)
+}
+
+/// Links `data` into a library called `soname` that exports `exports`. Every name the object lacks
+/// must be in one of `libraries`; those that supply one are loaded with it.
+pub fn link(data: [u8], soname: str, exports: Vec<str>, libraries: Vec<Library>) -> Vec<u8> fails { Refused } {
+    let o = parse(data)?
+
+    // What each relocation needs: an import, a slot the loader fills with an address, a stub that
+    // calls through the slot, or an address the loader corrects in place.
+    let imports: Vec<u64> = Vec.new()
+    let slots: Vec<u64> = Vec.new()
+    let stubs: Vec<u64> = Vec.new()
+    let corrections: u64 = 0
+    for r in o.relocs {
+        let foreign = o.symbols[r.symbol].section == 0
+        let calls = r.kind == CALL26 || r.kind == JUMP26
+        if foreign && o.symbols[r.symbol].import_at is .None {
+            o.symbols[r.symbol].import_at = .Some(imports.len())
+            imports.push(r.symbol)
+        }
+        if ((foreign && calls) || r.kind == GOT_LD_PREL19) && o.symbols[r.symbol].slot is .None {
+            o.symbols[r.symbol].slot = .Some(slots.len())
+            slots.push(r.symbol)
+        }
+        if foreign && calls && o.symbols[r.symbol].stub is .None {
+            o.symbols[r.symbol].stub = .Some(stubs.len())
+            stubs.push(r.symbol)
+        }
+        if r.kind == ABS64 { corrections += 1 }
+    }
+
+    // The names the loader needs, and the libraries they come from.
+    let strings = std.bytes.Bytes.new()
+    strings.push_byte(0)
+    let soname_at = add(mut strings, soname)
+    let needed: Vec<u64> = Vec.new()
+    let found: u64 = 0
+    for library in libraries {
+        let used: u64 = 0
+        for i in imports {
+            if library.names.contains(o.symbols[i].name) { used += 1 }
+        }
+        if used > 0 { needed.push(add(mut strings, library.name)) }
+        found += used
+    }
+    if found != imports.len() {
+        for i in imports {
+            let known = false
+            for library in libraries {
+                if library.names.contains(o.symbols[i].name) { known = true }
+            }
+            if !known { refuse("${o.symbols[i].name} is in none of the libraries")? }
+        }
+        refuse("a name is in two libraries")?
+    }
+    // The dynamic symbols: none, the imports, the exports.
+    let dynamic_symbols: Vec<u64> = imports.clone()
+    for name in exports {
+        let at: Option<u64> = .None
+        for i in 0..o.symbols.len() {
+            if o.symbols[i].name == name && o.symbols[i].section != 0 { at = .Some(i) }
+        }
+        let .Some(i) = at else { fail Refused { message: "the object has no $name" } }
+        dynamic_symbols.push(i)
+    }
+    let symbol_names: Vec<u64> = Vec.new()
+    for i in dynamic_symbols { symbol_names.push(add(mut strings, o.symbols[i].name)) }
+
+    // The first part: headers, the loader's tables, the object's read-only sections, the stubs.
+    let entries = dynamic_symbols.len() + 1
+    let symtab = Span { address: HEADER + PROGRAMS * PROGRAM, offset: HEADER + PROGRAMS * PROGRAM, size: entries * SYMBOL }
+    let rela = Span { address: symtab.end(), offset: symtab.end(), size: (corrections + slots.len()) * RELA }
+    let table = Span { address: rela.end(), offset: rela.end(), size: (2 + 2 * entries) * 4 }
+    let strtab = Span { address: table.end(), offset: table.end(), size: strings.len() }
+    let end = place(mut o.sections, .Code, strtab.end())
+    let stubs_at = aligned(end, 4)
+    let code = Span { address: 0, offset: 0, size: stubs_at + stubs.len() * STUB }
+
+    // The second: what the loader writes and then locks.
+    let fixed_offset = aligned(code.size, 8)
+    let fixed_address = next_page(code.end(), fixed_offset)
+    let dynamic = aligned(place(mut o.sections, .Fixed, fixed_address), 8)
+    let arrays: Vec<u64> = Vec.new()
+    for i in 0..o.sections.len() {
+        let kind = o.sections[i].kind
+        if kind == INIT_ARRAY || kind == FINI_ARRAY { arrays.push(i) }
+    }
+    let dynamic_size = (needed.len() + 11 + 2 * arrays.len()) * 16
+    let slots_at = dynamic + dynamic_size
+    let fixed = Span { address: fixed_address, offset: fixed_offset, size: slots_at + slots.len() * 8 - fixed_address }
+
+    // The third: variables. Those that start as zeros take no room in the file.
+    let data_offset = aligned(fixed.offset + fixed.size, 64)
+    let data_address = next_page(fixed.end(), data_offset)
+    let data_end = place(mut o.sections, .Data, data_address)
+    let filled = data_address
+    for s in o.sections {
+        if s.flags & ALLOC != 0 && s.part == .Data && s.kind != NOBITS { filled = std.num.max<u64>(filled, s.address + s.size) }
+    }
+    let variables = Span { address: data_address, offset: data_offset, size: filled - data_address }
+
+    let names_at = variables.offset + variables.size
+    // Android insists on section headers for the dynamic table and its strings.
+    let names = "\0.dynsym\0.dynstr\0.dynamic\0.shstrtab\0"
+    let headers = aligned(names_at + names.len(), 8)
+    let out = std.bytes.Bytes.zeroed(headers + 5 * SECTION)
+
+    for s in o.sections {
+        if s.flags & ALLOC == 0 || s.size == 0 { continue }
+        if s.kind == NOBITS {
+            if s.part != .Data { refuse("${s.name} has no contents")? }
+            continue
+        }
+        if s.offset > data.len() || s.size > data.len() - s.offset { refuse("${s.name} ends after the object")? }
+        out.copy_from_slice(offset_of(fixed, variables, s.address), data, s.offset, s.size)
+    }
+
+    out.put_u32_le(0, 0x464c_457f)
+    // 64-bit, little-endian, version 1; a shared library for arm64, version 1.
+    out.put_u32_le(4, 0x0001_0102)
+    out.put_u32_le(16, 0x00b7_0003)
+    out.put_u32_le(20, 1)
+    out.put_u64_le(32, HEADER)
+    out.put_u64_le(40, headers)
+    out.put_u16_le(52, HEADER.to_u16())
+    out.put_u16_le(54, PROGRAM.to_u16())
+    out.put_u16_le(56, PROGRAMS.to_u16())
+    out.put_u16_le(58, SECTION.to_u16())
+    out.put_u16_le(60, 5)
+    out.put_u16_le(62, 4)
+    let table_of = Span { address: dynamic, offset: offset_of(fixed, variables, dynamic), size: dynamic_size }
+    // Flags: 1 run, 2 write, 4 read.
+    put_program(mut out, 0, 1, 5, code, code.size, PAGE)
+    put_program(mut out, 1, 1, 6, fixed, fixed.size, PAGE)
+    put_program(mut out, 2, 1, 6, variables, data_end - data_address, PAGE)
+    put_program(mut out, 3, 2, 6, table_of, dynamic_size, 8)
+    // Locked after loading; the stack is not for running code.
+    put_program(mut out, 4, 0x6474_e552, 4, fixed, fixed.size, 1)
+    put_program(mut out, 5, 0x6474_e551, 6, Span { address: 0, offset: 0, size: 0 }, 0, 16)
+
+    // One hash bucket per symbol, each the start of a chain.
+    out.put_u32_le(table.offset, entries.to_u32())
+    out.put_u32_le(table.offset + 4, entries.to_u32())
+    for n in 0..dynamic_symbols.len() {
+        let s = o.symbols[dynamic_symbols[n]]
+        let at = symtab.offset + (n + 1) * SYMBOL
+        out.put_u32_le(at, symbol_names[n].to_u32())
+        // Bound globally or weakly, of no stated type.
+        out.set(at + 4, if s.weak && s.section == 0 { 0x20 } else { 0x10 })
+        if s.section != 0 {
+            // A function in no particular section: the loader only asks whether this is zero.
+            out.set(at + 4, 0x12)
+            out.put_u16_le(at + 6, 1)
+            out.put_u64_le(at + 8, o.sections[s.section].address + s.value)
+        }
+        let bucket = table.offset + 8 + hash(s.name).to_u64() % entries * 4
+        let chain = table.offset + 8 + (entries + n + 1) * 4
+        out.put_u32_le(chain, read(out.view_of(), bucket, 4)?.to_u32())
+        out.put_u32_le(bucket, (n + 1).to_u32())
+    }
+    out.copy_from_slice(strtab.offset, strings.view_of(), 0, strtab.size)
+    out.copy_from_str(names_at, names, 0, names.len())
+
+    let next = rela.offset
+    for i in 0..slots.len() {
+        let s = o.symbols[slots[i]]
+        let slot = slots_at + i * 8
+        if s.import_at is .Some(n) {
+            put_rela(mut out, next, slot, GLOB_DAT, n + 1, 0)
+        } else {
+            put_rela(mut out, next, slot, RELATIVE, 0, o.sections[s.section].address + s.value)
+        }
+        next += RELA
+    }
+    for i in 0..stubs.len() {
+        let at = stubs_at + i * STUB
+        let slot = slots_at + (o.symbols[stubs[i]].slot ?? 0) * 8
+        let d = distance(at, slot, 21, "a stub's slot")?
+        out.put_u32_le(at, 0x5800_0010 | (((d >> 2) & 0x7_ffff) << 5).to_u32())
+        out.put_u32_le(at + 4, 0xd61f_0200)
+    }
+
+    for r in o.relocs {
+        let s = o.symbols[r.symbol]
+        let place = o.sections[r.section].address + r.offset
+        let width: u64 = if r.kind == ABS64 { 8 } else { 4 }
+        let holds = o.sections[r.section]
+        if holds.kind == NOBITS || r.offset > holds.size || width > holds.size - r.offset {
+            refuse("a relocation is outside ${holds.name}")?
+        }
+        let at = offset_of(fixed, variables, place)
+        if r.kind == ABS64 {
+            if holds.part == .Code { refuse("${holds.name} is read only but holds an address")? }
+            if s.import_at is .Some(n) {
+                put_rela(mut out, next, place, ABS64, n + 1, r.addend)
+            } else {
+                put_rela(mut out, next, place, RELATIVE, 0, (o.sections[s.section].address + s.value).wrapping_add(r.addend))
+            }
+            next += RELA
+            continue
+        }
+        let target = if r.kind == GOT_LD_PREL19 {
+            slots_at + (s.slot ?? 0) * 8
+        } else if s.stub is .Some(n) {
+            stubs_at + n * STUB
+        } else if s.section == 0 {
+            fail Refused { message: "${s.name} is used in a way that needs it in this library" }
+        } else {
+            o.sections[s.section].address + s.value
+        }
+        let to = target.wrapping_add(r.addend)
+        let old = read(out.view_of(), at, 4)?.to_u32()
+        let new = if r.kind == CALL26 || r.kind == JUMP26 {
+            let d = distance(place, to, 28, s.name)?
+            if d % 4 != 0 { refuse("a call to the middle of an instruction")? }
+            old | ((d >> 2) & 0x3ff_ffff).to_u32()
+        } else if r.kind == ADR_PREL_LO21 {
+            let d = distance(place, to, 21, s.name)?
+            old | ((d & 3) << 29).to_u32() | (((d >> 2) & 0x7_ffff) << 5).to_u32()
+        } else if r.kind == LD_PREL_LO19 || r.kind == GOT_LD_PREL19 {
+            let d = distance(place, to, 21, s.name)?
+            if d % 4 != 0 { refuse("a load from an address that is not a multiple of 4")? }
+            old | (((d >> 2) & 0x7_ffff) << 5).to_u32()
+        } else if r.kind == PREL32 {
+            (distance(place, to, 32, s.name)? & 0xffff_ffff).to_u32()
+        } else {
+            fail Refused { message: "relocation ${r.kind} is not supported; was the object built with -code-model=tiny?" }
+        }
+        out.put_u32_le(at, new)
+    }
+
+    // The dynamic table: pairs of a tag and a value.
+    let tags: Vec<(u64, u64)> = Vec.new()
+    for n in needed { tags.push((1, n)) }
+    tags.push((14, soname_at))
+    tags.push((4, table.address))
+    tags.push((5, strtab.address))
+    tags.push((10, strtab.size))
+    tags.push((6, symtab.address))
+    tags.push((11, SYMBOL))
+    tags.push((7, rela.address))
+    tags.push((8, rela.size))
+    tags.push((9, RELA))
+    for i in arrays {
+        let s = o.sections[i]
+        tags.push((if s.kind == INIT_ARRAY { 25 } else { 26 }, s.address))
+        tags.push((if s.kind == INIT_ARRAY { 27 } else { 28 }, s.size))
+    }
+    // Look every name up when loading.
+    tags.push((0x6fff_fffb, 1))
+    tags.push((0, 0))
+    let at = offset_of(fixed, variables, dynamic)
+    for t in tags {
+        out.put_u64_le(at, t.0)
+        out.put_u64_le(at + 8, t.1)
+        at += 16
+    }
+
+    let here = headers + SECTION
+    let name: u64 = 1
+    // Type, flags, place, linked section, first global symbol, entry size.
+    for s in [(11u32, ALLOC, symtab, 2u32, 1u32, SYMBOL), (3, ALLOC, strtab, 0, 0, 0), (6, ALLOC | WRITE, table_of, 2, 0, 16),
+        (3, 0, Span { address: 0, offset: names_at, size: names.len() }, 0, 0, 0)] {
+        out.put_u32_le(here, name.to_u32())
+        out.put_u32_le(here + 4, s.0)
+        out.put_u64_le(here + 8, s.1)
+        out.put_u64_le(here + 16, s.2.address)
+        out.put_u64_le(here + 24, s.2.offset)
+        out.put_u64_le(here + 32, s.2.size)
+        out.put_u32_le(here + 40, s.3)
+        out.put_u32_le(here + 44, s.4)
+        out.put_u64_le(here + 48, 1)
+        out.put_u64_le(here + 56, s.5)
+        here += SECTION
+        // ".dynsym", ".dynstr" and ".dynamic" with their terminators.
+        name += if name == 17 { 9 } else { 8 }
+    }
+    out.into_vec()
+}
+
+/// Gives the loaded sections of `part` their addresses, from `start` on, those without contents
+/// last. Returns the end.
+fn place(mut sections: Vec<Section>, part: Part, start: u64) -> u64 {
+    let at = start
+    for empty in [false, true] {
+        for i in 0..sections.len() {
+            if sections[i].flags & ALLOC == 0 || sections[i].part != part || (sections[i].kind == NOBITS) != empty { continue }
+            at = aligned(at, sections[i].align)
+            sections[i].address = at
+            at += sections[i].size
+        }
+    }
+    at
+}
+
+fn put_rela(mut out: std.bytes.Bytes, at: u64, address: u64, kind: u32, symbol: u64, addend: u64) {
+    out.put_u64_le(at, address)
+    out.put_u32_le(at + 8, kind)
+    out.put_u32_le(at + 12, symbol.to_u32())
+    out.put_u64_le(at + 16, addend)
+}

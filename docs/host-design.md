@@ -13,8 +13,8 @@ Files (package `bloodhost`):
 - `host/host.blood` (`bloodhost.host`): entry point, application and scene delegate class, window.
 - `host/screen.blood` (`bloodhost.screen`, stage 2): the UIView subclass and the `blood_ui_*` callbacks.
 
-Stage 2 state: one Copy record `Screen` (view, renderer pointer, display link, session, size, scale, flags) in a
+Stage 2 state: one record `Screen` (view, renderer pointer, display link, session, size, scale, flags) in a
 `std.hot` box. Its handle is stored in the view's public `tag` property and is also the `host` handle passed to
 `surface.frame`. Callbacks (`blood_ui_present_frame`, ...) run while the session box is borrowed, so they only read
 the `Screen` box, never the session, and `Screen` is never held borrowed across a call that can call back.
-Renderer: unmodified `mac/metal_mac.m` through `ui_metal_*`.
+Renderer: `bloodhost.metal`, designed in `metal-design.md`.

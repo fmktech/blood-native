@@ -1,0 +1,135 @@
+/// APK Signature Scheme v2 with ECDSA P-256 and SHA-256, which Android accepts from 7.0 on.
+/// Specification: https://source.android.com/docs/security/features/apksigning/v2
+///
+/// For debug keys only: the certificate and signature code in `tls` is unaudited.
+namespace bloodpack.sign
+
+const ECDSA_SHA256: u32 = 0x0201
+const V2_BLOCK: u32 = 0x7109_871a
+const MAGIC: str = "APK Sig Block 42"
+const CHUNK: u64 = 1_048_576
+
+/// What comes before the 65-byte point in a P-256 SubjectPublicKeyInfo (RFC 5480).
+const SPKI: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+]
+
+/// 2026-01-01 and 2056-01-01. They are fixed so that one key always gives one certificate:
+/// Android refuses an update signed with another certificate, even for the same key.
+const NOT_BEFORE: i64 = 1_767_225_600
+const NOT_AFTER: i64 = 2_713_910_400
+const SECOND: i64 = 1_000_000_000
+
+/// Bytes with their length in front, as every list and field in the scheme is written.
+fn prefixed(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len + 4)
+    out.push_u32_le(body.len.to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// The digest of the whole APK: every part is cut into 1 MiB chunks, and the chunk digests are
+/// hashed again. `end` must point at the signing block, as if it were the central directory.
+pub fn digest(parts: bloodpack.archive.Parts) -> [u8; 32] {
+    let chunks = std.bytes.Bytes.new()
+    let count: u32 = 0
+    for part in [parts.entries.view_of(), parts.directory.view_of(), parts.end.view_of()] {
+        let at: u64 = 0
+        while at < part.len {
+            let size = std.num.min<u64>(CHUNK, part.len - at)
+            let h = std.crypto.Sha256.new()
+            h.update([0xa5])
+            let len = std.bytes.Bytes.new()
+            len.push_u32_le(size.to_u32())
+            h.update(len.view_of())
+            h.update(part[at..at + size])
+            let sum = h.finish()
+            chunks.push_bytes(sum)
+            count += 1
+            at += size
+        }
+    }
+    let top = std.bytes.Bytes.new()
+    top.push_byte(0x5a)
+    top.push_u32_le(count)
+    top.push_bytes(chunks.view_of())
+    std.crypto.sha256(top.view_of())
+}
+
+/// The self-signed certificate of a debug key. Its serial comes from the key.
+pub fn certificate(key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(key, mut point)
+    let sum = std.crypto.sha256(point)
+    let serial: [u8; 16] = [0; 16]
+    for i in 0..16u64 { serial[i] = sum[i] }
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Blood debug key",
+        key,
+        serial,
+        validity: tls.CertValidity {
+            not_before: std.time.Timestamp { ns: NOT_BEFORE * SECOND },
+            not_after: std.time.Timestamp { ns: NOT_AFTER * SECOND },
+        },
+    })?
+}
+
+/// The signing block that goes between the entries and the central directory.
+fn block(digest: [u8; 32], key: [u8; 32]) -> std.bytes.Bytes fails { tls.CertWriteError } {
+    let entry = std.bytes.Bytes.new()
+    entry.push_u32_le(ECDSA_SHA256)
+    entry.push_bytes(prefixed(digest).view_of())
+    let cert = certificate(key)?
+
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(prefixed(prefixed(entry.view_of()).view_of()).view_of())
+    signed.push_bytes(prefixed(prefixed(cert.view_of()).view_of()).view_of())
+    // No additional attributes.
+    signed.push_u32_le(0)
+
+    let signature = tls.ecdsa_p256_sign(key, std.crypto.sha256(signed.view_of()))
+    let record = std.bytes.Bytes.new()
+    record.push_u32_le(ECDSA_SHA256)
+    record.push_bytes(prefixed(signature.view_of()).view_of())
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(key, mut point)
+    let public = std.bytes.Bytes.new()
+    public.push_bytes(SPKI)
+    public.push_bytes(point)
+
+    let signer = std.bytes.Bytes.new()
+    signer.push_bytes(prefixed(signed.view_of()).view_of())
+    signer.push_bytes(prefixed(prefixed(record.view_of()).view_of()).view_of())
+    signer.push_bytes(prefixed(public.view_of()).view_of())
+    let value = prefixed(prefixed(signer.view_of()).view_of())
+
+    // The size counts everything after its first copy.
+    let size = 8 + 4 + value.len() + 8 + 16
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(size)
+    out.push_u64_le(4 + value.len())
+    out.push_u32_le(V2_BLOCK)
+    out.push_bytes(value.view_of())
+    out.push_u64_le(size)
+    out.push_str(MAGIC)
+    out
+}
+
+/// A key is a number from 1 to the order of P-256 minus 1.
+pub fn usable(key: [u8; 32]) -> bool { tls.p256_scalar_valid(key) }
+
+/// The signed APK. `key` must be `usable`.
+pub fn apk(move parts: bloodpack.archive.Parts, key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    let signature = block(digest(parts), key)?
+    let start = parts.entries.len() + signature.len()
+    for i in 0..4u64 {
+        parts.end.set(bloodpack.archive.END_OFFSET + i, ((start >> (8 * i)) & 0xff).to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(start + parts.directory.len() + parts.end.len())
+    out.push_bytes(parts.entries.view_of())
+    out.push_bytes(signature.view_of())
+    out.push_bytes(parts.directory.view_of())
+    out.push_bytes(parts.end.view_of())
+    out.into_vec()
+}

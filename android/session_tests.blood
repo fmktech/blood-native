@@ -1,4 +1,4 @@
-/// Drives a session the way `native_activity.c` does: opaque handles, wire events, snapshots.
+/// Drives a session the way the Android host does: opaque handles, wire events, snapshots.
 namespace bloodandroid.session_tests
 
 /// A Pixel-sized window in dp, and where the game draws its 5x5 board in it.
@@ -17,7 +17,7 @@ priv fn at(cell: u64) -> (f32, f32) {
 priv fn wire(points: f32) -> i32 { (points * 16.0).to_i32() }
 
 priv fn send(h: u64, kind: u32, a: i32, b: i32, t_ns: u64) -> u32 needs { ui.WindowHost } {
-    bloodandroid.event(h, ui.engine.HostEvent { kind, mods: 0, a, b, t_ns }, false)
+    bloodandroid.event(h, h, ui.engine.HostEvent { kind, mods: 0, a, b, t_ns }, false)
 }
 
 priv fn game_in(bytes: [u8]) -> lights.Game {

@@ -14,17 +14,24 @@ pub fn open(snapshot: [u8]) -> u64 {
 
 pub fn close(session: u64) -> bool { std.hot.try_box_drop<Session>(session) }
 
-/// Routes one event, presents a frame to `screen` if one is due, and returns `ui.ios.REQ_*` bits.
-pub fn event(session: u64, screen: u64, ev: ui.engine.HostEvent, reduce_motion: bool) -> u32 needs { ui.WindowHost } {
-    std.hot.try_with_box_mut<Session, u32>(session, { mut s =>
+/// Hands one event to the game. Returns whether the game changed and has to be saved. Call `frame` next.
+pub fn route(session: u64, ev: ui.engine.HostEvent, reduce_motion: bool) -> bool {
+    std.hot.try_with_box_mut<Session, bool>(session, { mut s =>
         s.surface.window.prefer(if reduce_motion { .Reduced } else { .Full })
         s.model.observe(ev.t_ns)
         // `dirty` is cleared after every event, so here it means `observe` changed the game.
         if s.model.dirty { s.surface.window.invalidate() }
         ui.ios.route(mut s.surface.window, mut s.model, ev)
+        s.model.take_dirty()
+    }) ?? false
+}
+
+/// Presents a frame to `screen` if one is due, and returns `ui.ios.REQ_*` bits. The snapshot bit is never set:
+/// `route` says when to save.
+pub fn frame(session: u64, screen: u64) -> u32 needs { ui.WindowHost } {
+    std.hot.try_with_box_mut<Session, u32>(session, { mut s =>
         s.surface.frame(s.model, screen)
-        let dirty = s.model.take_dirty()
-        s.surface.requests(0, dirty)
+        s.surface.requests(0, false)
     }) ?? 0
 }
 

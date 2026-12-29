@@ -3,7 +3,7 @@
 /// `main` is a reserved export name, so the program is linked with `-Wl,-e,_blood_app_main`.
 namespace bloodhost
 
-/// One class serves as application delegate and scene delegate. `host/Info.plist` names it too.
+/// One class serves as application delegate and scene delegate. `tools/plist.blood` names it too.
 const DELEGATE_CLASS: std.ffi.CStr = c"BloodLightsHost"
 /// Return and argument types of `scene:willConnectToSession:options:`.
 const CONNECT_TYPES: std.ffi.CStr = c"v@:@@@"
@@ -38,12 +38,12 @@ pub fn start(argc: i32, argv: u64) -> i32 {
 }
 
 /// Creates the delegate class. It does not declare `UIApplicationDelegate`: UIKit keeps no runtime
-/// object for that protocol, and only looks for the methods.
+/// object for that protocol, and only looks for the methods. For the same reason a missing
+/// `UIWindowSceneDelegate` does not stop the launch.
 priv fn register_delegate() -> bool needs { bloodhost.uikit.Kit, Imps } {
     let .Some(class) = bloodhost.uikit.Kit.allocate_class(bloodhost.uikit.Kit.responder_class(), DELEGATE_CLASS, 0) else { return false }
-    let .Some(scene_delegate) = bloodhost.uikit.Kit.find_protocol(c"UIWindowSceneDelegate") else { return false }
-    let ok = bloodhost.uikit.Kit.add_protocol(class, scene_delegate)
-        && bloodhost.uikit.Kit.add_method3(class, bloodhost.uikit.Kit.selector(c"scene:willConnectToSession:options:"), Imps.connect(), CONNECT_TYPES)
+    if bloodhost.uikit.Kit.find_protocol(c"UIWindowSceneDelegate") is .Some(p) { let _ = bloodhost.uikit.Kit.add_protocol(class, p) }
+    let ok = bloodhost.uikit.Kit.add_method3(class, bloodhost.uikit.Kit.selector(c"scene:willConnectToSession:options:"), Imps.connect(), CONNECT_TYPES)
         && bloodhost.uikit.Kit.add_method1(class, bloodhost.uikit.Kit.selector(c"sceneDidBecomeActive:"), Imps.active(), SCENE_TYPES)
         && bloodhost.uikit.Kit.add_method1(class, bloodhost.uikit.Kit.selector(c"sceneWillResignActive:"), Imps.inactive(), SCENE_TYPES)
         && bloodhost.uikit.Kit.add_method1(class, bloodhost.uikit.Kit.selector(c"sceneDidDisconnect:"), Imps.disconnect(), SCENE_TYPES)

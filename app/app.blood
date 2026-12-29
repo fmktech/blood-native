@@ -1,5 +1,5 @@
 /// Blood Lights: the game's state, drawing and updates. The rules live in `lights`; the host
-/// bridge lives in `bloodlights.ios`.
+/// bridge lives in `bloodhost.ios`.
 namespace bloodlights
 
 /// Fills the whole root as an opaque quad; the iOS host repeats this colour behind the safe area.

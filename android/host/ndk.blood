@@ -1,0 +1,124 @@
+/// The parts of the NDK this app calls, and the log.
+namespace blooddroid.ndk
+
+/// `ANativeWindow *`.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Window { priv raw: u64 }
+pub fn Window.from_raw(raw: u64) -> Window { Window { raw } }
+
+/// `AInputQueue *`.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Queue { priv raw: u64 }
+pub fn Queue.from_raw(raw: u64) -> Queue { Queue { raw } }
+
+/// `AInputEvent *`.
+@derive(Copy)
+@repr(transparent) pub struct Event { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Looper { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Choreographer { priv raw: u64 }
+
+/// `AAssetManager *`.
+@derive(Copy)
+@repr(transparent) pub struct Assets { priv raw: u64 }
+
+/// `AAsset *`.
+@derive(Copy)
+@repr(transparent) pub struct Asset { priv raw: u64 }
+
+/// `AConfiguration *`.
+@derive(Copy)
+@repr(transparent) pub struct Config { priv raw: u64 }
+
+/// The start of `ANativeActivity` in `android/native_activity.h`, on 64-bit Android. Only the
+/// folder for expansion files follows it.
+@derive(Copy)
+@repr(C) pub struct Activity {
+    /// `ANativeActivityCallbacks`: a table of function pointers, indexed by the `ON_` constants.
+    pub callbacks: std.ffi.MutPtr<u64>
+    pub vm: u64
+    pub env: u64
+    pub object: u64
+    /// The app's private folder, as a C string.
+    pub internal_path: std.ffi.Ptr<u8>
+    pub external_path: u64
+    pub sdk: i32
+    pub reserved: i32
+    /// Ours: the handle of this activity's `Screen`.
+    pub instance: u64
+    pub assets: Assets
+}
+
+pub const ON_DESTROY: u64 = 5
+pub const ON_WINDOW_CREATED: u64 = 7
+pub const ON_WINDOW_RESIZED: u64 = 8
+pub const ON_WINDOW_REDRAW: u64 = 9
+pub const ON_WINDOW_DESTROYED: u64 = 10
+pub const ON_QUEUE_CREATED: u64 = 11
+pub const ON_QUEUE_DESTROYED: u64 = 12
+pub const ON_CONTENT_RECT: u64 = 13
+
+/// `AInputEvent_getType` of a touch.
+pub const MOTION: i32 = 2
+/// `ALOOPER_POLL_CALLBACK`.
+pub const POLL_CALLBACK: i32 = -2
+
+pub extern service Ndk {
+    priv fn log_write(level: i32, tag: std.ffi.CStr, @ptr text: [u8]) -> i32 = "__android_log_write"
+    priv fn log_two(level: i32, tag: std.ffi.CStr, form: std.ffi.CStr, a: std.ffi.CStr, b: std.ffi.CStr) -> i32 = "__android_log_print"
+    fn looper() -> Looper = "ALooper_forThread"
+    fn choreographer() -> Choreographer = "AChoreographer_getInstance"
+    fn post_frame(c: Choreographer, tick: std.ffi.CFn<fn(i64, u64) -> ()>, data: u64) = "AChoreographer_postFrameCallback"
+    fn queue_attach(q: Queue, looper: Looper, ident: i32, ready: std.ffi.CFn<fn(i32, i32, u64) -> i32>, data: u64) = "AInputQueue_attachLooper"
+    fn queue_detach(q: Queue) = "AInputQueue_detachLooper"
+    fn queue_next(q: Queue, mut out: Option<Event>) -> i32 = "AInputQueue_getEvent"
+    fn queue_pre_dispatch(q: Queue, e: Event) -> i32 = "AInputQueue_preDispatchEvent"
+    fn queue_finish(q: Queue, e: Event, handled: i32) = "AInputQueue_finishEvent"
+    fn event_kind(e: Event) -> i32 = "AInputEvent_getType"
+    fn motion_action(e: Event) -> i32 = "AMotionEvent_getAction"
+    fn motion_x(e: Event, pointer: u64) -> f32 = "AMotionEvent_getX"
+    fn motion_y(e: Event, pointer: u64) -> f32 = "AMotionEvent_getY"
+    fn asset_open(m: Assets, name: std.ffi.CStr, mode: i32) -> Option<Asset> = "AAssetManager_open"
+    fn asset_len(a: Asset) -> i64 = "AAsset_getLength64"
+    fn asset_read(a: Asset, @ptr mut out: [u8], len: u64) -> i32 = "AAsset_read"
+    fn asset_close(a: Asset) = "AAsset_close"
+    fn config_new() -> Config = "AConfiguration_new"
+    fn config_read(c: Config, m: Assets) = "AConfiguration_fromAssetManager"
+    fn config_density(c: Config) -> i32 = "AConfiguration_getDensity"
+    fn config_delete(c: Config) = "AConfiguration_delete"
+    fn window_width(w: Window) -> i32 = "ANativeWindow_getWidth"
+    fn window_height(w: Window) -> i32 = "ANativeWindow_getHeight"
+}
+
+const INFO: i32 = 4
+const ERROR: i32 = 6
+
+fn write(level: i32, message: str) needs { Ndk } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(message)
+    bytes.push_byte(0)
+    let _ = Ndk.log_write(level, c"BloodLights", bytes.view_of())
+}
+
+pub fn log(message: str) needs { Ndk } { write(INFO, message) }
+pub fn fault(message: str) needs { Ndk } { write(ERROR, message) }
+
+/// `fault` for constants. It does not allocate.
+pub fn fault_at(what: std.ffi.CStr, place: std.ffi.CStr) needs { Ndk } {
+    let _ = Ndk.log_two(ERROR, c"BloodLights", c"%s: %s", what, place)
+}
+
+/// The bytes of the C string at `p`, without its end. C strings in a record are plain pointers;
+/// `std.ffi.CStr` there would be a pointer and a length.
+pub fn c_bytes(p: std.ffi.Ptr<u8>) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.new()
+    loop {
+        let b = p.read_at(out.len())
+        if b == 0 { break () }
+        out.push(b)
+    }
+    out
+}

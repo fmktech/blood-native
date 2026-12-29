@@ -1,0 +1,301 @@
+/// Text without Java: reads a TrueType font and paints lines of it as coverage. No Android calls
+/// here, so it is tested on a computer.
+///
+/// It reads what the files in `android/fonts/` hold: glyph 1 is the space and the rest of ASCII
+/// follows in order, there are no hints, no kerning, and parts of a composite glyph only move.
+namespace bloodandroid.font
+
+pub struct Face {
+    data: Vec<u8>
+    glyphs: u64
+    places: u64
+    advances: u64
+    units: f32
+    ascent: f32
+    descent: f32
+    cap: f32
+}
+
+/// A painted line: rows of `shape.width` bytes, 255 where the ink covers a pixel fully.
+pub struct Picture {
+    pub shape: bloodandroid.frame.Shape
+    pub pixels: Vec<u8>
+}
+
+/// The longest side of a picture, in pixels.
+const MAX_SIDE: i32 = 4096
+/// The glyph for a character the font lacks: an empty box.
+const MISSING: u64 = 0
+/// The glyphs of a file: the missing one and the 95 printable characters of ASCII.
+const GLYPHS: u32 = 96
+
+fn u16_at(f: [u8], at: u64) -> u64 { std.bytes.load_u16_be(f, at).to_u64() }
+fn i16_at(f: [u8], at: u64) -> f32 { std.bytes.load_i16_be(f, at).to_f32() }
+
+/// Where the table called `tag` starts.
+fn table(f: [u8], tag: [u8]) -> Option<u64> {
+    for i in 0..u16_at(f, 4) {
+        let entry = 12 + i * 16
+        if std.bytes.eq(f[entry..entry + 4], tag) { return .Some(std.bytes.load_u32_be(f, entry + 8).to_u64()) }
+    }
+    .None
+}
+
+/// Reads a font file, or gives `.None` when it is not one of the kind described above.
+pub fn open(move data: Vec<u8>) -> Option<Face> {
+    let f = data.view_of()
+    if f.len < 12 || std.bytes.load_u32_be(f, 0) != 0x0001_0000 { return .None }
+    let head = table(f, b"head") ?? return .None
+    let hhea = table(f, b"hhea") ?? return .None
+    let maxp = table(f, b"maxp") ?? return .None
+    let glyphs = table(f, b"glyf") ?? return .None
+    let places = table(f, b"loca") ?? return .None
+    let advances = table(f, b"hmtx") ?? return .None
+    // Short offsets, and an advance for every glyph.
+    if u16_at(f, head + 50) != 0 || u16_at(f, maxp + 4) != GLYPHS.to_u64() || u16_at(f, hhea + 34) != GLYPHS.to_u64() { return .None }
+    let units = u16_at(f, head + 18).to_f32()
+    let ascent = i16_at(f, hhea + 4)
+    let descent = -i16_at(f, hhea + 6)
+    // The top of an H.
+    let cap = i16_at(f, glyphs + u16_at(f, places + glyph_of(72) * 2) * 2 + 8)
+    .Some(Face { data: move data, glyphs, places, advances, units, ascent, descent, cap })
+}
+
+fn glyph_of(byte: u8) -> u64 { if byte >= 32 && byte < 127 { byte.to_u64() - 31 } else { MISSING } }
+
+/// Whether `byte` continues a character of UTF-8. The first byte of each stands for all of it.
+fn continues(byte: u8) -> bool { (byte & 0xC0) == 0x80 }
+
+fn advance_of(f: Face, glyph: u64) -> f32 { u16_at(f.data.view_of(), f.advances + glyph * 4).to_f32() }
+
+/// How far the pen moves over `text` at `size`. `ui` asks for this and for `metrics` during layout,
+/// where an allocation traps; the budget makes that so for every caller.
+@budget(max_heap_allocs: 0)
+pub fn width(f: Face, text: [u8], size: f32) -> f32 {
+    let units: f32 = 0.0
+    for byte in text { if !continues(byte) { units += advance_of(f, glyph_of(byte)) } }
+    units * size / f.units
+}
+
+@budget(max_heap_allocs: 0)
+pub fn metrics(f: Face, size: f32) -> bloodandroid.frame.Metrics {
+    let k = size / f.units
+    bloodandroid.frame.Metrics { ascent: f.ascent * k, descent: f.descent * k, leading: 0.0, cap: f.cap * k }
+}
+
+/// Where a glyph's outline starts, or `.None` when it has no ink.
+fn outline_of(f: Face, glyph: u64) -> Option<u64> {
+    let from = u16_at(f.data.view_of(), f.places + glyph * 2)
+    if from == u16_at(f.data.view_of(), f.places + glyph * 2 + 2) { return .None }
+    .Some(f.glyphs + from * 2)
+}
+
+/// Paints one line at `size` pixels, or gives `.None` when nothing in it has ink or it is too large.
+pub fn paint(f: Face, text: [u8], size: f32) -> Option<Picture> {
+    let k = size / f.units
+    let left: f32 = 1.0e9
+    let right: f32 = -1.0e9
+    let low: f32 = 1.0e9
+    let high: f32 = -1.0e9
+    let pen: f32 = 0.0
+    for byte in text {
+        if continues(byte) { continue }
+        let glyph = glyph_of(byte)
+        if outline_of(f, glyph) is .Some(at) {
+            let d = f.data.view_of()
+            left = std.num.min<f32>(left, pen + i16_at(d, at + 2))
+            low = std.num.min<f32>(low, i16_at(d, at + 4))
+            right = std.num.max<f32>(right, pen + i16_at(d, at + 6))
+            high = std.num.max<f32>(high, i16_at(d, at + 8))
+        }
+        pen += advance_of(f, glyph)
+    }
+    if right <= left || high <= low || (right - left) * k > MAX_SIDE.to_f32() || (high - low) * k > MAX_SIDE.to_f32() { return .None }
+    // An empty pixel on every side, so rounding never leaves the picture.
+    let x = (left * k).floor().to_i32() - 1
+    let y = (high * k).ceil().to_i32() + 1
+    let shape = bloodandroid.frame.Shape {
+        width: (right * k).ceil().to_i32() + 1 - x, height: y + 1 - (low * k).floor().to_i32()
+        left: x, baseline: y, advance: pen * k
+    }
+    let ink = Ink { width: shape.width.to_u64(), change: Vec.filled<f32>((shape.width * shape.height).to_u64(), 0.0) }
+    let at: f32 = 0.0
+    for byte in text {
+        if continues(byte) { continue }
+        let glyph = glyph_of(byte)
+        draw(f, mut ink, glyph, Pen { x: at * k - x.to_f32(), y: y.to_f32(), k })
+        at += advance_of(f, glyph)
+    }
+    .Some(Picture { shape, pixels: ink.pixels() })
+}
+
+/// Where a glyph's origin lies in the picture, and how many pixels a font unit has.
+@derive(Copy)
+struct Pen { x: f32, y: f32, k: f32 }
+
+@derive(Copy)
+struct Point { x: f32, y: f32 }
+
+fn between(a: Point, b: Point) -> Point { Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 } }
+
+const ON_CURVE: u8 = 1
+const REPEAT: u8 = 8
+/// Flags of a composite glyph's part.
+const WORDS: u64 = 1
+const MORE: u64 = 32
+
+fn draw(f: Face, mut ink: Ink, glyph: u64, pen: Pen) {
+    let at = outline_of(f, glyph) ?? return
+    let d = f.data.view_of()
+    let contours = std.bytes.load_i16_be(d, at)
+    if contours < 0 {
+        let part = at + 10
+        loop {
+            let flags = u16_at(d, part)
+            let wide = (flags & WORDS) != 0
+            let dx = if wide { i16_at(d, part + 4) } else { signed(d[part + 4]) }
+            let dy = if wide { i16_at(d, part + 6) } else { signed(d[part + 5]) }
+            draw(f, mut ink, u16_at(d, part + 2), Pen { x: pen.x + dx * pen.k, y: pen.y - dy * pen.k, k: pen.k })
+            if (flags & MORE) == 0 { return }
+            part += if wide { 8 } else { 6 }
+        }
+    }
+    let ends = at + 10
+    let count = u16_at(d, ends + contours.to_u64() * 2 - 2) + 1
+    let next = ends + contours.to_u64() * 2
+    next += 2 + u16_at(d, next)
+    let flags: Vec<u8> = Vec.with_capacity<u8>(count)
+    while flags.len() < count {
+        let flag = d[next]
+        flags.push(flag)
+        next += 1
+        if (flag & REPEAT) != 0 {
+            for _ in 0..d[next].to_u64() { flags.push(flag) }
+            next += 1
+        }
+    }
+    let (xs, after) = axis(d, next, flags.view_of(), 2, 16)
+    let (ys, _) = axis(d, after, flags.view_of(), 4, 32)
+    let from: u64 = 0
+    for c in 0..contours.to_u64() {
+        let end = u16_at(d, ends + c * 2) + 1
+        let points: Vec<Point> = Vec.with_capacity<Point>(end - from)
+        for i in from..end { points.push(Point { x: pen.x + xs[i] * pen.k, y: pen.y - ys[i] * pen.k }) }
+        if end > from { contour(mut ink, points.view_of(), flags[from..end]) }
+        from = end
+    }
+}
+
+fn signed(b: u8) -> f32 { if b > 127 { b.to_f32() - 256.0 } else { b.to_f32() } }
+
+/// Reads one coordinate of every point, and where the next table starts. `short` marks a point whose
+/// step is one byte; `same` is then its sign, and otherwise says that the point does not move.
+fn axis(d: [u8], at: u64, flags: [u8], short: u8, same: u8) -> (Vec<f32>, u64) {
+    let out: Vec<f32> = Vec.with_capacity<f32>(flags.len)
+    let next = at
+    let v: f32 = 0.0
+    for flag in flags {
+        if (flag & short) != 0 {
+            v += if (flag & same) != 0 { d[next].to_f32() } else { -d[next].to_f32() }
+            next += 1
+        } else if (flag & same) == 0 {
+            v += i16_at(d, next)
+            next += 2
+        }
+        out.push(v)
+    }
+    (out, next)
+}
+
+/// Draws a closed outline. Between two control points in a row lies a point on the curve.
+fn contour(mut ink: Ink, points: [Point], flags: [u8]) {
+    let last = points.len - 1
+    let start = if (flags[0] & ON_CURVE) != 0 { points[0] } else if (flags[last] & ON_CURVE) != 0 { points[last] } else { between(points[0], points[last]) }
+    let from = start
+    let control: Option<Point> = .None
+    for i in 0..points.len {
+        let p = points[i]
+        if (flags[i] & ON_CURVE) != 0 {
+            if control is .Some(c) { ink.curve(from, c, p) } else { ink.line(from, p) }
+            from = p
+            control = .None
+        } else {
+            if control is .Some(c) {
+                let middle = between(c, p)
+                ink.curve(from, c, middle)
+                from = middle
+            }
+            control = .Some(p)
+        }
+    }
+    if control is .Some(c) { ink.curve(from, c, start) } else { ink.line(from, start) }
+}
+
+/// How much more of each pixel is covered than of the one to its left, as a sum over the edges that
+/// cross its row. Adding a row up gives the exact covered areas, without sampling.
+struct Ink {
+    width: u64
+    change: Vec<f32>
+}
+
+fn Ink.curve(mut ink: Ink, a: Point, b: Point, c: Point) {
+    let dx = a.x - 2.0 * b.x + c.x
+    let dy = a.y - 2.0 * b.y + c.y
+    // Enough lines to stay within a 25th of a pixel of the curve.
+    let steps = 1 + ((dx * dx + dy * dy) * 48.0).sqrt().sqrt().to_u64()
+    let from = a
+    for i in 1..steps {
+        let t = i.to_f32() / steps.to_f32()
+        let u = 1.0 - t
+        let to = Point { x: u * u * a.x + 2.0 * u * t * b.x + t * t * c.x, y: u * u * a.y + 2.0 * u * t * b.y + t * t * c.y }
+        ink.line(from, to)
+        from = to
+    }
+    ink.line(from, c)
+}
+
+fn Ink.line(mut ink: Ink, a: Point, b: Point) {
+    if a.y == b.y { return }
+    let down = a.y < b.y
+    let top = if down { a } else { b }
+    let bottom = if down { b } else { a }
+    let slope = (bottom.x - top.x) / (bottom.y - top.y)
+    let x = top.x
+    for row in top.y.floor().to_u64()..bottom.y.ceil().to_u64() {
+        let height = std.num.min<f32>(row.to_f32() + 1.0, bottom.y) - std.num.max<f32>(row.to_f32(), top.y)
+        let to = x + slope * height
+        ink.span(row * ink.width, std.num.min<f32>(x, to), std.num.max<f32>(x, to), if down { height } else { -height })
+        x = to
+    }
+}
+
+/// Adds the part of an edge inside one row: it runs from `x0` to `x1` and covers `height` of the row.
+fn Ink.span(mut ink: Ink, row: u64, x0: f32, x1: f32, height: f32) {
+    let first = x0.floor().to_u64()
+    let end = std.num.max<u64>(x1.ceil().to_u64(), first + 1)
+    // What the edge has added to the pixels up to here.
+    let done: f32 = 0.0
+    for p in first..end {
+        // The area right of the edge inside this pixel, from the parts of the edge before and in it.
+        let left = p.to_f32()
+        let area = if x1 - x0 < 0.0001 { left + 1.0 - (x0 + x1) * 0.5 } else {
+            let a = std.num.max<f32>(x0, left)
+            let b = std.num.min<f32>(x1, left + 1.0)
+            ((a - x0) + (b - a) * (left + 1.0 - (a + b) * 0.5)) / (x1 - x0)
+        }
+        ink.change[row + p] += (area - done) * height
+        done = area
+    }
+    ink.change[row + end] += (1.0 - done) * height
+}
+
+fn Ink.pixels(ink: Ink) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(ink.change.len())
+    let sum: f32 = 0.0
+    for i in 0..ink.change.len() {
+        if i % ink.width == 0 { sum = 0.0 }
+        sum += ink.change[i]
+        out.push((std.num.min<f32>(sum.abs(), 1.0) * 255.0).round().to_u8())
+    }
+    out
+}

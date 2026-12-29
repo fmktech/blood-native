@@ -1,4 +1,4 @@
-/// `bloodtools`: builds, installs, runs and taps Blood Lights. Replaces scripts/*.sh.
+/// `bloodtools`: builds, installs, runs and taps Blood Lights.
 /// Decisions are pure (plan, plist, simctl); this file runs the children and writes files.
 namespace bloodtools
 
@@ -176,35 +176,16 @@ fn listing() -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } 
     output_of("xcrun simctl list -j", plan.xcrun(["simctl", "list", "-j"]))?
 }
 
-/// The sources of the upstream UI host. Stops unless they are there; clones them when vendor/blood is missing.
-fn require_vendor(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
-    let ui = "${root}/vendor/blood/pkg/ui"
-    let marker = "${ui}/ios/BloodViewController.m"
-    if std.sys.Fs.exists(marker)? {
-        return ui
-    }
-    if std.sys.Fs.exists("${root}/vendor/blood")? {
-        fail Failed { message: "vendor/blood is incomplete (no ${marker}). Delete it and run again" }
-    }
-    say("==> Cloning Blood v${plan.BLOOD_VERSION} sources\n")?
-    run_step("cloning Blood", root, ["git", "clone", "--quiet", "--depth", "1", "--branch", "v${plan.BLOOD_VERSION}",
-        "https://github.com/anomalyco/blood", "${root}/vendor/blood"], "")?
-    if !std.sys.Fs.exists(marker)? {
-        fail Failed { message: "vendor/blood is incomplete after cloning" }
-    }
-    ui
-}
-
 /// Builds the static library and the .app for `t`. Returns the .app directory.
-fn build_app(root: str, blood: str, t: plan.Target, ui: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+fn build_app(root: str, blood: str, t: plan.Target) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError } {
     say("==> Building the Blood static library for ${t.blood}\n")?
     let lib = plan.blood_staticlib(blood, root, t)
     run_step(lib.label, lib.cwd, lib.argv, "")?
     let app = "${t.out}/${plan.APP_NAME}.app"
     run_step("removing the old app", root, ["rm", "-rf", app.clone()], "")?
     std.sys.Fs.make_dir_all(app)?
-    say("==> Compiling the host and linking\n")?
-    let link = plan.link_app(root, t, ui, "${app}/${plan.APP_NAME}")
+    say("==> Linking the app\n")?
+    let link = plan.link_app(root, t, "${app}/${plan.APP_NAME}")
     run_step(link.label, link.cwd, link.argv, "")?
     std.sys.write_text("${app}/Info.plist", plist.render(plist.bloodlights()))?
     app
@@ -229,17 +210,16 @@ pub fn cmd_sim(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     let blood = blood_path()?
     require_blood(blood)?
     require_sdk("iphonesimulator")?
+    let t = plan.simulator(root)
+    let app = build_app(root, blood, t)?
+    if opts.build_only {
+        say("==> Built ${app}\n")?
+        return
+    }
     let ls = listing()?
     let runtime = match simctl.ios_runtime(ls)? {
         .Some(r) => r,
         .None => fail Failed { message: "no iOS simulator runtime is installed. Add one in Xcode > Settings > Components (several GB). This tool does not download it" },
-    }
-    let ui = require_vendor(root)?
-    let t = plan.simulator(root)
-    let app = build_app(root, blood, t, ui)?
-    if opts.build_only {
-        say("==> Built ${app}\n")?
-        return
     }
     // Always address the simulator by UDID: `booted` could be somebody else's.
     let udid = match simctl.find_udid(ls, opts.device)? {
@@ -283,10 +263,9 @@ pub fn cmd_device(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     let blood = blood_path()?
     require_blood(blood)?
     require_sdk("iphoneos")?
-    let ui = require_vendor(root)?
     let t = plan.device(root)
     let out = t.out.clone()
-    let app = build_app(root, blood, t, ui)?
+    let app = build_app(root, blood, t)?
     let nm = output_of("nm", plan.xcrun(["nm", "-u", "${app}/${plan.APP_NAME}"]))?
     let names = unique_sorted(nm)
     let listing_text = std.text.join(names, "\n")
@@ -347,7 +326,7 @@ pub fn cmd_tap(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     let passed: u64 = 0
     for line in text.lines() {
         let t = line.trim()
-        if t.starts_with("error: ") || t.starts_with("Executed ") {
+        if t.starts_with("error: ") || t.contains(": error: ") || t.starts_with("Executed ") {
             say("$t\n")?
         }
         if t.starts_with("Test Case ") && t.contains(" passed") {
@@ -363,7 +342,7 @@ pub fn cmd_tap(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     }
     say("$passed of $expected tests passed\n")?
     if !succeeded(run_status) {
-        fail Failed { message: "xcodebuild exited with ${describe(run_status)}; the end of ${log} is above" }
+        fail Failed { message: "xcodebuild exited with ${describe(run_status)}; its errors are above and the full log is ${log}" }
     }
     if passed != expected {
         fail Failed { message: "not every test ran ($passed of $expected passed); see ${log}" }
@@ -371,7 +350,7 @@ pub fn cmd_tap(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
 }
 
 /// The command table: `args` is the command and its options.
-pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, std.json.Bad, std.Malformed } {
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Failed, std.sys.IoError, std.json.Bad, std.Malformed } {
     if args.len() == 0 {
         std.sys.Stdio.eprintln(usage())
         return 2
@@ -402,7 +381,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
 }
 
 /// Entry point: `./run COMMAND [options]`. Prints the failure and exits 1 on any stop.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     try {
         dispatch(args)?
@@ -411,8 +390,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             std.sys.Stdio.eprintln("error: $message")
             1
         },
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("error: a file or process operation failed (see the message above)")
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: a file or process operation failed: $kind $path")
             1
         },
         std.json.Bad { .. } => {

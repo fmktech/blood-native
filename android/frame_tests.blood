@@ -1,0 +1,56 @@
+namespace bloodandroid.frame_tests
+
+priv fn lanes(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
+priv fn halves(d: f32) -> simd<f16, 4> { std.simd.f16x4.from_array([d.to_f16(), 0.0, 0.0, d.to_f16()]) }
+
+priv fn quad(kind: u32, flags: u32, clip: f32, shadow: f32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: lanes(1.0, 2.0, 30.0, 40.0), clip: lanes(0.0, 0.0, clip, clip), kind, flags
+        radii: halves(4.0), border: halves(0.0), fill: halves(1.0), second_ink: halves(1.0), shadow: halves(shadow)
+    }
+}
+
+priv fn line(face: u8, align: u8, alpha: u8) -> ui.engine.TextRun {
+    ui.engine.TextRun {
+        rect: lanes(10.0, 20.0, 100.0, 30.0), clip: lanes(0.0, 0.0, 0.0, 0.0), byte_off: 2, byte_len: 5
+        size_milli: 256, face, align, rgba: [255, 255, 255, alpha], shift: std.simd.f32x2.from_array([0.0, 0.0]), loose: 0.0, fade_y: 0.0
+    }
+}
+
+const SHAPE: bloodandroid.frame.Shape = bloodandroid.frame.Shape { width: 90, height: 40, left: -2, baseline: 32, advance: 80.0 }
+const METRICS: bloodandroid.frame.Metrics = bloodandroid.frame.Metrics { ascent: 15.0, descent: 5.0, leading: 0.0, cap: 12.0 }
+const NONE: [(u64, str); 0] = []
+
+test "a line sits at the left, the middle or the right of its box" {
+    // 80 of the 200 pixels are inked; the baseline is at (20 + (30 + 15 - 5) / 2) * 2 = 80.
+    let rect: [f32; 4] = [10.0, 20.0, 100.0, 30.0]
+    assert bloodandroid.frame.place(rect, 0, SHAPE, METRICS, 2.0) == (18, 48)
+    assert bloodandroid.frame.place(rect, 1, SHAPE, METRICS, 2.0) == (78, 48)
+    assert bloodandroid.frame.place(rect, 2, SHAPE, METRICS, 2.0) == (138, 48)
+}
+
+test "trimmed text is centred on its capitals, and long text starts at the left" {
+    // The baseline is at (20 + (30 + 12) / 2) * 2 = 82.
+    assert bloodandroid.frame.place([10.0, 20.0, 100.0, 30.0], ui.engine.RUN_TRIM_CAP, SHAPE, METRICS, 2.0) == (18, 50)
+    assert bloodandroid.frame.place([10.0, 20.0, 5.0, 30.0], 1, SHAPE, METRICS, 2.0) == (18, 48)
+}
+
+test "the game's boxes and lines can be drawn" {
+    let quads = [quad(ui.engine.QUAD_RECT, 0, 0.0, 0.0), quad(ui.engine.QUAD_RECT, ui.engine.QUAD_SQUIRCLE, 0.0, 0.0)]
+    let runs = [line(ui.FACE_BOLD, 1 | ui.engine.RUN_ON_DARK, 255), line(99, 255, 0)]
+    assert bloodandroid.frame.refuse(quads, runs, 7, [(0, "images")]) is .None
+}
+
+test "everything else is refused by name" {
+    assert bloodandroid.frame.refuse([], [], 0, [(0, "icons"), (3, "images")]) == .Some("images")
+    for q in [
+        quad(ui.engine.QUAD_GLOW, 0, 0.0, 0.0), quad(ui.engine.QUAD_RECT, ui.engine.QUAD_FROST, 0.0, 0.0),
+        quad(ui.engine.QUAD_RECT, 0, 5.0, 0.0), quad(ui.engine.QUAD_RECT, 0, 0.0, 0.5),
+    ] {
+        assert bloodandroid.frame.refuse([q], [], 0, NONE) is .Some(_)
+    }
+    for r in [line(99, 0, 255), line(0, ui.engine.RUN_BANDED, 255), line(0, ui.engine.RUN_CLIP_INDEX, 255)] {
+        assert bloodandroid.frame.refuse([], [r], 7, NONE) is .Some(_)
+    }
+    assert bloodandroid.frame.refuse([], [line(0, 0, 255)], 6, NONE) is .Some(_)
+}

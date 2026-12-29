@@ -1,5 +1,4 @@
-/// Renders the app's Info.plist from typed values. The keys and values are those of the
-/// host/Info.plist this tool replaces; `plutil -convert json` on both must agree.
+/// Renders the app's Info.plist from typed values.
 namespace bloodtools.plist
 
 /// Everything the Info.plist of the game needs. Fixed keys (status bar, dark UI) are not fields.
@@ -17,7 +16,7 @@ pub struct Spec {
     launch_screen: bool,
 }
 
-/// The Blood Lights app, as host/Info.plist describes it.
+/// The Blood Lights app.
 pub fn bloodlights() -> Spec {
     Spec {
         bundle_id: "dev.local.bloodlights",

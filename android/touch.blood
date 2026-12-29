@@ -1,0 +1,62 @@
+/// Follows one finger and turns its movements into the events a game of buttons needs.
+namespace bloodandroid.touch
+
+/// How far a finger may move and still tap, in dp.
+const TAP_SLOP: f32 = 7.0
+
+/// `AMotionEvent` actions, without the pointer index in their second byte.
+const DOWN: i32 = 0
+const UP: i32 = 1
+const MOVE: i32 = 2
+const CANCEL: i32 = 3
+const SECOND_DOWN: i32 = 5
+
+@derive(Copy, Eq, Show)
+pub enum Finger {
+    Away
+    /// Pressing since it went down at this point.
+    Pressing { x: f32, y: f32 }
+    /// Moved too far to be a tap: the press is cancelled and movement scrolls. Holds the last height.
+    Scrolling { y: f32 }
+}
+
+/// One event for the game: an `EV_*` kind and its two numbers, in dp.
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub kind: u32
+    pub a: f32
+    pub b: f32
+}
+
+/// Takes one motion event at `x`, `y`. A second finger ends the press: the rest of that gesture is
+/// ignored, because Android renumbers fingers when one lifts.
+pub fn Finger.moved(mut f: Finger, action: i32, x: f32, y: f32) -> Vec<Step> {
+    let out: Vec<Step> = Vec.new()
+    let act = action & 0xFF
+    if act == DOWN {
+        f = .Pressing { x, y }
+        out.push(Step { kind: ui.engine.EV_DOWN, a: x, b: y })
+    } else if act == MOVE || act == UP {
+        match f {
+            .Away => {}
+            .Pressing { x: x0, y: y0 } => {
+                if std.f32.hypot(x - x0, y - y0) > TAP_SLOP {
+                    f = .Scrolling { y }
+                    out.push(Step { kind: ui.engine.EV_BLUR, a: x0, b: y0 })
+                    out.push(Step { kind: ui.engine.EV_SCROLL, a: 0.0, b: y - y0 })
+                } else if act == UP {
+                    out.push(Step { kind: ui.engine.EV_UP, a: x, b: y })
+                }
+            }
+            .Scrolling { y: from } => {
+                f = .Scrolling { y }
+                if y != from { out.push(Step { kind: ui.engine.EV_SCROLL, a: 0.0, b: y - from }) }
+            }
+        }
+        if act == UP { f = .Away }
+    } else if act == CANCEL || act == SECOND_DOWN {
+        if f is .Pressing { x: x0, y: y0 } { out.push(Step { kind: ui.engine.EV_BLUR, a: x0, b: y0 }) }
+        f = .Away
+    }
+    out
+}

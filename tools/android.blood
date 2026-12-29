@@ -1,10 +1,9 @@
-/// The Android commands: packaging the game as an APK without Gradle, and tapping it through adb.
+/// The Android commands: packaging the game as an APK, and tapping it through adb.
 /// Every adb call names its device, because other emulators may be running.
 namespace bloodtools.android
 
-pub const SDK_PLATFORM: str = "android-35"
+/// Only `android-verify` uses the build-tools.
 pub const BUILD_TOOLS: str = "36.0.0"
-pub const NDK: str = "29.0.14206865"
 pub const SYSTEM_IMAGE: str = "system-images;android-34;google_apis;x86_64"
 pub const AVD: str = "BloodLights_POC"
 /// The console port of this project's emulator, and the adb serial that follows from it.
@@ -14,17 +13,9 @@ pub const ACTIVITY: str = "dev.local.bloodlights/android.app.NativeActivity"
 /// android.app.NativeActivity loads `lib<LIB>.so`.
 pub const LIB: str = "bloodlights"
 
-/// The upstream files `android/apk/package.blood` compiles, relative to vendor/blood/pkg/ui.
-/// Quoted includes reach upwards, so the copy keeps the upstream layout.
-pub const NATIVE: [str; 7] = [
-    "ui_host_abi.h", "ui_host_abi_gen.h", "ui_clips.h", "ui_icons.h",
-    "mac/ui_types.h", "android/AndroidApp.h", "android/host",
-]
-
-/// Where the SDK, the NDK inside it and a JDK are.
+/// Where the SDK is. Building the APK does not need one.
 pub struct Kit {
     sdk: str,
-    java: str,
 }
 
 fn tool(kit: Kit, name: str) -> str { "${kit.sdk}/build-tools/${BUILD_TOOLS}/$name" }
@@ -41,78 +32,156 @@ pub fn launch(kit: Kit, serial: str) -> Vec<str> {
     adb(kit, serial, ["shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-f", "0x10200000", "-n", ACTIVITY])
 }
 
-/// The manifest. No Java code; Back stays a key event, which the native host needs from API 36 on.
-pub fn manifest() -> str {
-    let t = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-    t.push("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"${bloodtools.plan.BUNDLE_ID}\" android:versionCode=\"1\" android:versionName=\"0.1\">\n")
-    t.push("  <uses-feature android:name=\"android.hardware.vulkan.version\" android:version=\"0x401000\" android:required=\"true\"/>\n")
-    t.push("  <application android:label=\"Blood Lights\" android:hasCode=\"false\" android:debuggable=\"true\" android:extractNativeLibs=\"false\" android:enableOnBackInvokedCallback=\"false\" android:theme=\"@android:style/Theme.DeviceDefault.NoActionBar\">\n")
-    t.push("    <activity android:name=\"android.app.NativeActivity\" android:exported=\"true\" android:screenOrientation=\"portrait\" android:configChanges=\"orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode\">\n")
-    t.push("      <meta-data android:name=\"android.app.lib_name\" android:value=\"${LIB}\"/>\n")
-    t.push("      <intent-filter>\n        <action android:name=\"android.intent.action.MAIN\"/>\n        <category android:name=\"android.intent.category.LAUNCHER\"/>\n      </intent-filter>\n")
-    t.push("    </activity>\n  </application>\n</manifest>\n")
-    t
+fn attr(name: str, id: u32, move value: bloodpack.axml.Value) -> bloodpack.axml.Attr {
+    bloodpack.axml.Attr { name: name.clone(), id, value: move value }
 }
 
-/// Everything between a clean `out` and a signed `out/BloodLights.apk`, in order. `out/stage` is
-/// laid out like the APK.
-pub fn package_steps(root: str, blood: str, kit: Kit, out: str) -> Vec<bloodtools.plan.Step> {
-    let stage = "$out/stage"
-    let so = "lib/arm64-v8a/lib${LIB}.so"
+fn named(tag: str, name: str) -> bloodpack.axml.Element {
+    bloodpack.axml.Element { name: tag.clone(), attrs: [attr("name", 0x0101_0003, .Text { text: name.clone() })], children: Vec.new() }
+}
+
+/// The manifest. The ids are the public ones of `android.R.attr` and `android.R.style`. No Java
+/// code; Back stays a key event, which the native host needs from API 36 on.
+pub fn manifest() -> bloodpack.axml.Element {
+    let sdk = bloodpack.axml.Element { name: "uses-sdk", attrs: [
+        attr("minSdkVersion", 0x0101_020c, .Int { value: 28 }),
+        // From 35 on, Android 15 draws apps under the system bars and only Java can ask how large
+        // those are.
+        attr("targetSdkVersion", 0x0101_0270, .Int { value: 34 }),
+    ], children: Vec.new() }
+    // OpenGL ES 3.0.
+    let graphics = bloodpack.axml.Element { name: "uses-feature", attrs: [
+        attr("glEsVersion", 0x0101_0281, .Hex { value: 0x0003_0000 }),
+        attr("required", 0x0101_028e, .Bool { value: true }),
+    ], children: Vec.new() }
+
+    let library = named("meta-data", "android.app.lib_name")
+    library.attrs.push(attr("value", 0x0101_0024, .Text { text: LIB }))
+    let launcher = bloodpack.axml.Element { name: "intent-filter", attrs: Vec.new(), children: [
+        named("action", "android.intent.action.MAIN"),
+        named("category", "android.intent.category.LAUNCHER"),
+    ] }
+    let activity = named("activity", "android.app.NativeActivity")
+    activity.attrs.push(attr("exported", 0x0101_0010, .Bool { value: true }))
+    // Portrait.
+    activity.attrs.push(attr("screenOrientation", 0x0101_001e, .Int { value: 1 }))
+    // keyboard, keyboardHidden, navigation, orientation, screenLayout, uiMode, screenSize,
+    // smallestScreenSize and density do not restart the activity.
+    activity.attrs.push(attr("configChanges", 0x0101_001f, .Hex { value: 0x1ff0 }))
+    activity.children.push(move library)
+    activity.children.push(move launcher)
+
+    let app = bloodpack.axml.Element { name: "application", attrs: [
+        // Theme.DeviceDefault.NoActionBar
+        attr("theme", 0x0101_0000, .Ref { id: 0x0103_0129 }),
+        attr("label", 0x0101_0001, .Text { text: "Blood Lights" }),
+        attr("hasCode", 0x0101_000c, .Bool { value: false }),
+        attr("debuggable", 0x0101_000f, .Bool { value: true }),
+        attr("extractNativeLibs", 0x0101_04ea, .Bool { value: false }),
+        attr("enableOnBackInvokedCallback", 0x0101_066c, .Bool { value: false }),
+    ], children: [move activity] }
+    bloodpack.axml.Element { name: "manifest", attrs: [
+        attr("versionCode", 0x0101_021b, .Int { value: 1 }),
+        attr("versionName", 0x0101_021c, .Text { text: "0.1" }),
+        attr("package", 0, .Text { text: bloodtools.plan.BUNDLE_ID }),
+    ], children: [move sdk, move graphics, move app] }
+}
+
+/// The one name Android looks up in the library.
+const ENTRY: str = "ANativeActivity_onCreate"
+
+/// The steps from the game to one arm64 object, `out/app.o`, with the system's LLVM. Blood compiles
+/// to LLVM bitcode and `tools/cc/ld.lld` merges it into one file.
+pub fn object_steps(root: str, blood: str, out: str) -> Vec<bloodtools.plan.Step> {
     let steps: Vec<bloodtools.plan.Step> = Vec.new()
-    steps.push(bloodtools.plan.step("building the arm64 library", root.clone(), bloodtools.plan.words([
-        "env", "ANDROID_NDK_HOME=${kit.sdk}/ndk/${NDK}", blood.clone(), "build", "bloodapk.main",
-        "--emit", "cdylib", "--target", "android-arm64", "-o", "$stage/$so",
+    steps.push(bloodtools.plan.step("compiling to LLVM bitcode", root.clone(), bloodtools.plan.words([
+        "env", "BLOOD_CC=$root/tools/cc/clang", blood.clone(), "build", "blooddroid.main", "--emit", "cdylib",
+        "--target", "android-arm64", "--release", "--opt", "z", "--lto", "full", "-o", "$out/app.bc",
     ])))
-    steps.push(bloodtools.plan.step("packaging the manifest", root.clone(), bloodtools.plan.words([
-        tool(kit, "aapt2"), "link", "--manifest", "$out/AndroidManifest.xml",
-        "-I", "${kit.sdk}/platforms/${SDK_PLATFORM}/android.jar",
-        "--min-sdk-version", "28", "--target-sdk-version", "35", "-o", "$out/unaligned.apk",
+    steps.push(bloodtools.plan.step("adding the start code", root.clone(), bloodtools.plan.words([
+        "llvm-link", "$out/app.bc", "$root/android/start.ll", "-o", "$out/whole.bc",
     ])))
-    // `-0 ""` stores the library uncompressed: Android maps it straight from the APK.
-    steps.push(bloodtools.plan.step("adding the library", stage.clone(), bloodtools.plan.words([
-        tool(kit, "aapt"), "add", "-0", "", "$out/unaligned.apk", so,
+    steps.push(bloodtools.plan.step("optimizing for size", root.clone(), bloodtools.plan.words([
+        "opt", "-passes=internalize,lto<Oz>", "-internalize-public-api-list=$ENTRY", "$out/whole.bc", "-o", "$out/small.bc",
     ])))
-    steps.push(bloodtools.plan.step("aligning", root.clone(), bloodtools.plan.words([
-        tool(kit, "zipalign"), "-f", "-P", "16", "4", "$out/unaligned.apk", "$out/${bloodtools.plan.APP_NAME}.apk",
-    ])))
-    // The apksigner script runs whichever `java` is first in PATH, so call its jar.
-    steps.push(bloodtools.plan.step("signing", root.clone(), bloodtools.plan.words([
-        "${kit.java}/bin/java", "-jar", tool(kit, "lib/apksigner.jar"), "sign", "--ks", "$out/../debug.keystore",
-        "--ks-pass", "pass:android", "$out/${bloodtools.plan.APP_NAME}.apk",
+    // `bloodpack.elf` needs the tiny code model.
+    steps.push(bloodtools.plan.step("making arm64 code", root.clone(), bloodtools.plan.words([
+        "llc", "-O2", "-filetype=obj", "-relocation-model=pic", "-code-model=tiny", "$out/small.bc", "-o", "$out/app.o",
     ])))
     steps
 }
 
-/// A throwaway debug key with the well-known debug password. It lives in the ignored build directory.
-pub fn keystore(kit: Kit, path: str) -> Vec<str> {
-    bloodtools.plan.words([
-        "${kit.java}/bin/keytool", "-genkeypair", "-keystore", path.clone(), "-storepass", "android", "-keypass", "android",
-        "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
-        "-dname", "CN=Android Debug,O=Android,C=US",
-    ])
+/// Reads `android/imports.txt`: each library, then its functions, indented.
+pub fn libraries(text: str) -> Vec<bloodpack.elf.Library> {
+    let out: Vec<bloodpack.elf.Library> = Vec.new()
+    for line in text.lines() {
+        let word = line.trim()
+        if word == "" || word.starts_with("#") { continue }
+        if line.starts_with(" ") && out.len() > 0 {
+            let last = out.len() - 1
+            out[last].names.push(word)
+        } else {
+            out.push(bloodpack.elf.Library { name: word, names: Vec.new() })
+        }
+    }
+    out
 }
 
-/// The middle of a cell in pixels, on a full-screen portrait surface. It repeats the layout of
-/// `bloodlights`: 20 dp padding, 8 dp gaps, 192 dp above the board and 90 dp below it, padding included.
-pub fn cell_at(width: u64, height: u64, density: u64, cell: u64) -> (u64, u64) {
+/// The signed APK. The library starts on a 16 KB boundary, the largest page Android uses.
+/// `fonts` are asset names and their bytes.
+pub fn package_apk(move library: Vec<u8>, move fonts: Vec<(str, Vec<u8>)>, key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    let files: Vec<bloodpack.archive.Entry> = Vec.new()
+    files.push(bloodpack.archive.Entry { path: "AndroidManifest.xml", data: bloodpack.axml.encode(manifest()), align: 4 })
+    files.push(bloodpack.archive.Entry { path: "lib/arm64-v8a/lib${LIB}.so", data: move library, align: 16384 })
+    for font in move fonts { files.push(bloodpack.archive.Entry { path: "assets/${font.0}", data: font.1, align: 4 }) }
+    bloodpack.sign.apk(bloodpack.archive.write(files), key)?
+}
+
+/// The part of the screen between the system bars, in pixels.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub left: u64
+    pub top: u64
+    pub right: u64
+    pub bottom: u64
+}
+
+/// The app's area in what `dumpsys window displays` prints: `mAppBounds=Rect(0, 128 - 1080, 2337)`.
+pub fn area_in(text: str) -> Option<Area> {
+    let parts = text.split("mAppBounds=Rect(")
+    if parts.len() < 2 { return .None }
+    let inside = parts[1].split(")")[0].replace(" - ", ", ")
+    let n: Vec<u64> = Vec.new()
+    for word in inside.split(", ") {
+        n.push(try { std.num.parse_u64(word)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        })
+    }
+    if n.len() != 4 || n[2] <= n[0] || n[3] <= n[1] { return .None }
+    .Some(Area { left: n[0], top: n[1], right: n[2], bottom: n[3] })
+}
+
+/// The middle of a cell in screen pixels. It repeats the layout of `bloodlights` inside `area`:
+/// 20 dp padding, 8 dp gaps, 192 dp above the board and 90 dp below it, padding included.
+pub fn cell_at(area: Area, density: u64, cell: u64) -> (u64, u64) {
     let px = density.to_f64() / 160.0
-    let w = width.to_f64() / px
-    let h = height.to_f64() / px
+    let w = (area.right - area.left).to_f64() / px
+    let h = (area.bottom - area.top).to_f64() / px
     let n = lights.SIDE.to_f64()
     let side = std.num.clamp<f64>(std.num.min<f64>(w - 40.0, h - 282.0), 44.0 * n + 8.0 * (n - 1.0), 520.0)
     let size = (side - 8.0 * (n - 1.0)) / n
     let x = (w - side) / 2.0 + size / 2.0 + (size + 8.0) * (cell % lights.SIDE).to_f64()
     let y = (h - side - 282.0) / 2.0 + 192.0 + size / 2.0 + (size + 8.0) * (cell / lights.SIDE).to_f64()
-    ((x * px).to_u64(), (y * px).to_u64())
+    (area.left + (x * px).to_u64(), area.top + (y * px).to_u64())
 }
 
 /// The middle of the New game button, which is 44 dp under the board.
-pub fn new_game_at(width: u64, height: u64, density: u64) -> (u64, u64) {
-    let last = cell_at(width, height, density, lights.CELLS - 1)
-    let above = cell_at(width, height, density, lights.CELLS - 1 - lights.SIDE)
+pub fn new_game_at(area: Area, density: u64) -> (u64, u64) {
+    let last = cell_at(area, density, lights.CELLS - 1)
+    let above = cell_at(area, density, lights.CELLS - 1 - lights.SIDE)
     let size = (last.1 - above.1).to_f64() - 8.0 * density.to_f64() / 160.0
-    (width / 2, (last.1.to_f64() + size / 2.0 + 44.0 * density.to_f64() / 160.0).to_u64())
+    ((area.left + area.right) / 2, (last.1.to_f64() + size / 2.0 + 44.0 * density.to_f64() / 160.0).to_u64())
 }
 
 /// A raw `screencap`: width, height, format and colour space as little-endian u32, then RGBA rows.
@@ -139,10 +208,10 @@ pub fn read_shot(move data: Vec<u8>) -> Shot fails { bloodtools.Failed } {
 }
 
 /// The board a screenshot shows: a lit cell is bright red, a dark one nearly black.
-pub fn board_in(shot: Shot, density: u64) -> lights.Board {
+pub fn board_in(shot: Shot, area: Area, density: u64) -> lights.Board {
     let bits: u32 = 0
     for cell in 0..lights.CELLS {
-        let at = cell_at(shot.width, shot.height, density, cell)
+        let at = cell_at(area, density, cell)
         let pixel = SHOT_HEADER + (at.1 * shot.width + at.0) * 4
         if shot.data[pixel] > 150 { bits |= 1u32 << cell.to_u32() }
     }
@@ -170,62 +239,120 @@ fn require(path: str, what: str) needs { std.sys.Fs } fails { bloodtools.Failed,
     }
 }
 
-/// ANDROID_HOME and JAVA_HOME, or ~/Android/Sdk and the JDK mise knows.
-fn find_kit() -> Kit needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloodtools.Failed, std.sys.IoError } {
+/// ANDROID_HOME, or ~/Android/Sdk.
+fn find_kit() -> Kit needs { std.sys.Env, std.sys.Fs } fails { bloodtools.Failed, std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? ""
     let sdk = std.sys.Env.var("ANDROID_HOME") ?? "$home/Android/Sdk"
     require(sdk, "the Android SDK")?
+    Kit { sdk }
+}
+
+/// JAVA_HOME, or the JDK mise knows. Only creating the emulator and `android-verify` need one.
+fn find_java() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloodtools.Failed, std.sys.IoError } {
     let java = match std.sys.Env.var("JAVA_HOME") {
         .Some(dir) => dir,
         .None => bloodtools.output_of("mise where java@temurin-21", ["mise", "where", "java@temurin-21"])?.trim(),
     }
-    require("$java/bin/keytool", "a JDK")?
-    Kit { sdk, java }
+    require("$java/bin/java", "a JDK")?
+    java
 }
 
-/// Copies the upstream host into the package that compiles it.
-fn copy_native(root: str, ui: str) needs { std.sys.Fs, std.sys.Process } fails { bloodtools.Failed, std.sys.IoError } {
-    let native = "$root/android/apk/native"
-    bloodtools.run_step("clearing the host copy", root, ["rm", "-rf", native.clone()], "")?
-    std.sys.Fs.make_dir_all("$native/android")?
-    std.sys.Fs.make_dir_all("$native/mac")?
-    for f in NATIVE {
-        bloodtools.run_step("copying the upstream host", root, ["cp", "-R", "$ui/$f", "$native/$f"], "")?
+/// The debug signing key: 32 bytes from the system's random source, kept in the ignored build
+/// directory. A new file there is readable by its owner only.
+fn debug_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { bloodtools.Failed, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        let fresh = try { std.sys.Random.bytes(32)? } catch {
+            e => fail bloodtools.Failed { message: "the system gave no random bytes: $e" },
+        }
+        std.sys.Fs.write(path, fresh)?
     }
+    let raw = std.sys.Fs.read(path)?
+    let key: [u8; 32] = [0; 32]
+    if raw.len() == 32 {
+        for i in 0..32u64 { key[i] = raw[i] }
+    }
+    if !bloodpack.sign.usable(key) {
+        fail bloodtools.Failed { message: "$path is not a signing key; delete it to get a new one" }
+    }
+    key
 }
 
-fn build(root: str, kit: Kit) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
+fn build(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
     let blood = bloodtools.blood_path()?
     bloodtools.require_blood(blood)?
-    require("${kit.sdk}/ndk/${NDK}", "the NDK")?
-    require(tool(kit, "aapt2"), "build-tools ${BUILD_TOOLS}")?
-    require("${kit.sdk}/platforms/${SDK_PLATFORM}/android.jar", "the SDK platform")?
-    copy_native(root, bloodtools.require_vendor(root)?)?
     let out = "$root/build/android/apk"
     bloodtools.run_step("clearing old output", root, ["rm", "-rf", out.clone()], "")?
-    std.sys.Fs.make_dir_all("$out/stage/lib/arm64-v8a")?
-    std.sys.write_text("$out/AndroidManifest.xml", manifest())?
-    let key = "$out/../debug.keystore"
-    if !std.sys.Fs.exists(key)? {
-        bloodtools.run_step("creating a debug key", root, keystore(kit, key), "")?
+    std.sys.Fs.make_dir_all(out)?
+    for step in object_steps(root, blood, out) {
+        bloodtools.say("==> ${step.label}\n")?
+        bloodtools.run_step(step.label, step.cwd, step.argv, "")?
     }
-    for s in package_steps(root, blood, kit, out) {
-        bloodtools.say("==> ${s.label}\n")?
-        bloodtools.run_step(s.label, s.cwd, s.argv, "")?
+    bloodtools.say("==> linking, packaging and signing\n")?
+    let object = std.sys.Fs.read("$out/app.o")?
+    let system = try { libraries(std.sys.Fs.read_text("$root/android/imports.txt")?) } catch {
+        std.Malformed { .. } => fail bloodtools.Failed { message: "android/imports.txt is not UTF-8" },
+        _ => ?,
     }
-    "$out/${bloodtools.plan.APP_NAME}.apk"
+    let library = try { bloodpack.elf.link(object.view_of(), "lib${LIB}.so", [ENTRY], system)? } catch {
+        bloodpack.elf.Refused { message } => fail bloodtools.Failed { message: "linking failed: $message" },
+    }
+    std.sys.Fs.write("$out/lib${LIB}.so", library)?
+    let key = debug_key("$out/../debug.key")?
+    let apk = "$out/${bloodtools.plan.APP_NAME}.apk"
+    let fonts: Vec<(str, Vec<u8>)> = Vec.new()
+    for weight in ["400", "500", "600", "700"] {
+        fonts.push(("roboto-$weight.ttf", std.sys.Fs.read("$root/android/fonts/roboto-$weight.ttf")?))
+    }
+    let bytes = try { package_apk(move library, move fonts, key)? } catch {
+        e => fail bloodtools.Failed { message: "signing failed: $e" },
+    }
+    std.sys.Fs.write(apk, bytes)?
+    apk
+}
+
+/// `android-verify`: has Google's tools and the device judge the built APK, then a copy with one
+/// changed byte, which both must refuse.
+fn cmd_verify(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
+    let opts = parse(args, false)?
+    let root = bloodtools.root()?
+    let kit = find_kit()?
+    let java = find_java()?
+    let apk = "$root/build/android/apk/${bloodtools.plan.APP_NAME}.apk"
+    require(apk, "the APK")?
+    require(tool(kit, "aapt2"), "build-tools ${BUILD_TOOLS}")?
+    let verify = bloodtools.plan.words(["$java/bin/java", "-jar", tool(kit, "lib/apksigner.jar"), "verify", "--verbose", "--print-certs"])
+    let good = verify.clone()
+    good.push(apk.clone())
+    bloodtools.run_step("apksigner", root, good, "")?
+    bloodtools.run_step("zipalign", root, [tool(kit, "zipalign"), "-c", "-v", "-P", "16", "4", apk.clone()], "")?
+    bloodtools.run_step("aapt2", root, [tool(kit, "aapt2"), "dump", "badging", apk.clone()], "")?
+
+    let bytes = std.sys.Fs.read(apk)?
+    let middle = bytes.len() / 2
+    bytes[middle] = bytes[middle] ^ 1
+    let bad = "$root/build/android/apk/flipped.apk"
+    std.sys.Fs.write(bad, bytes)?
+    verify.push(bad.clone())
+    let judged = bloodtools.capture(verify)?
+    if bloodtools.succeeded(judged.status) { fail bloodtools.Failed { message: "apksigner accepted a changed APK" } }
+    bloodtools.say("ok apksigner refuses a changed byte: ${judged.stderr.trim()} ${judged.stdout.trim()}\n")?
+    let installed = bloodtools.capture(adb(kit, opts.serial, ["install", "-r", bad]))?
+    if bloodtools.succeeded(installed.status) || !installed.stderr.contains("INSTALL_PARSE_FAILED") {
+        fail bloodtools.Failed { message: "${opts.serial} did not refuse a changed APK: ${installed.stdout}${installed.stderr}" }
+    }
+    bloodtools.say("ok ${opts.serial} refuses a changed byte: ${installed.stderr.trim()}\n")?
 }
 
 /// `android`: build, install and launch on the emulator, which must be running.
-fn cmd_run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
+fn cmd_run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
     let opts = parse(args, true)?
     let root = bloodtools.root()?
-    let kit = find_kit()?
-    let apk = build(root, kit)?
+    let apk = build(root)?
     if opts.build_only {
         bloodtools.say("==> Built $apk\n")?
         return
     }
+    let kit = find_kit()?
     let abis = bloodtools.output_of("reading the device's ABIs", adb(kit, opts.serial, ["shell", "getprop", "ro.product.cpu.abilist"]))?
     if !abis.contains("arm64-v8a") {
         fail bloodtools.Failed { message: "${opts.serial} cannot run arm64 code (it lists ${abis.trim()})" }
@@ -247,21 +374,19 @@ fn cmd_emulator(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process
     require(emulator, "the emulator")?
     let have = bloodtools.output_of("listing emulators", [emulator.clone(), "-list-avds"])?
     if !have.lines().contains(AVD) {
-        bloodtools.run_step("creating the emulator", root, ["env", "JAVA_HOME=${kit.java}",
+        bloodtools.run_step("creating the emulator", root, ["env", "JAVA_HOME=${find_java()?}",
             "${kit.sdk}/cmdline-tools/latest/bin/avdmanager", "create", "avd", "-n", AVD, "-k", SYSTEM_IMAGE, "-d", "pixel_6"], "")?
     }
     bloodtools.run_step("the emulator", root, [emulator, "-avd", AVD, "-port", PORT,
         "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot", "-memory", "3072", "-cores", "4"], "")?
 }
 
-fn see(root: str, kit: Kit, serial: str, density: u64) -> (Shot, lights.Board) needs { std.sys.Fs, std.sys.Process } fails { bloodtools.Failed, std.sys.IoError } {
+fn see(root: str, kit: Kit, serial: str, area: Area, density: u64) -> lights.Board needs { std.sys.Fs, std.sys.Process } fails { bloodtools.Failed, std.sys.IoError } {
     // Long enough for the toggle animation to land.
     bloodtools.run_step("waiting", root, ["sleep", "1"], "")?
     let raw = "$root/build/android/screen.raw"
     bloodtools.run_step("taking a screenshot", root, adb(kit, serial, ["exec-out", "screencap"]), raw)?
-    let shot = read_shot(std.sys.Fs.read(raw)?)?
-    let board = board_in(shot, density)
-    (move shot, board)
+    board_in(read_shot(std.sys.Fs.read(raw)?)?, area, density)
 }
 
 /// `android-tap-test`: taps the running game and reads the board back from the screen's pixels.
@@ -272,19 +397,18 @@ fn cmd_tap(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     let text = bloodtools.output_of("reading the density", adb(kit, opts.serial, ["shell", "wm", "density"]))?
     let .Some(density) = density_in(text) else { fail bloodtools.Failed { message: "no density in: $text" } }
     bloodtools.run_step("launching", root, launch(kit, opts.serial), "")?
-    let first = see(root, kit, opts.serial, density)?
-    let width = first.0.width
-    let height = first.0.height
-    let start = new_game_at(width, height, density)
-    tap(root, kit, opts.serial, start)?
-    let board = see(root, kit, opts.serial, density)?.1
-    if board == first.1 { fail bloodtools.Failed { message: "New game kept the old board" } }
+    let displays = bloodtools.output_of("reading the app's area", adb(kit, opts.serial, ["shell", "dumpsys", "window", "displays"]))?
+    let .Some(area) = area_in(displays) else { fail bloodtools.Failed { message: "dumpsys names no mAppBounds" } }
+    let first = see(root, kit, opts.serial, area, density)?
+    tap(root, kit, opts.serial, new_game_at(area, density))?
+    let board = see(root, kit, opts.serial, area, density)?
+    if board == first { fail bloodtools.Failed { message: "New game kept the old board" } }
     bloodtools.say("ok New game\n")?
     // The corners, an edge and the centre. A solved board would ignore the next tap and fail the test.
     for cell in [0u64, 4, 2, 12, 20, 24] {
         board.press(cell)
-        tap(root, kit, opts.serial, cell_at(width, height, density, cell))?
-        let now = see(root, kit, opts.serial, density)?.1
+        tap(root, kit, opts.serial, cell_at(area, density, cell))?
+        let now = see(root, kit, opts.serial, area, density)?
         if now != board { fail bloodtools.Failed { message: "tapping cell $cell showed board ${now.raw()}, not ${board.raw()}" } }
         bloodtools.say("ok cell $cell\n")?
     }
@@ -328,17 +452,21 @@ pub fn usage() -> str {
     t.push("        create this project's emulator when missing and run it, headless, until it is stopped\n")
     t.push("  android-tap-test [--serial NAME]\n")
     t.push("        tap the game and check the board in screenshots\n")
+    t.push("  android-verify [--serial NAME]\n")
+    t.push("        check the built APK with the SDK's tools, and that a changed byte is refused\n")
     t.push("The serial NAME defaults to ${SERIAL}, this project's emulator.\n")
     t
 }
 
-pub fn dispatch(command: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
+pub fn dispatch(command: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bloodtools.Failed, std.sys.IoError } {
     if command == "android" {
         cmd_run(args)?
     } else if command == "android-emulator" {
         cmd_emulator(args)?
     } else if command == "android-tap-test" {
         cmd_tap(args)?
+    } else if command == "android-verify" {
+        cmd_verify(args)?
     } else {
         fail bloodtools.Failed { message: "unknown command $command\n\n${usage()}" }
     }

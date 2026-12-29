@@ -1,0 +1,10 @@
+/// `bloodpack`: writes and signs an APK without the Android SDK or a JDK. Bytes in, bytes out: `.Fs`
+/// is only here because `tls` asks for it.
+/// The signing code is upstream's `tls` package, which calls itself pre-alpha and unaudited, so use
+/// it for debug builds only.
+Package {
+    name: "bloodpack"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    test_deps: [Dep { name: "zip", source: .Blood }]
+    caps: [.Fs]
+}

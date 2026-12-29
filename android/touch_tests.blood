@@ -1,0 +1,42 @@
+namespace bloodandroid.touch_tests
+
+const DOWN: i32 = 0
+const UP: i32 = 1
+const MOVE: i32 = 2
+const CANCEL: i32 = 3
+/// `ACTION_POINTER_DOWN` for the pointer with index 1.
+const SECOND_DOWN: i32 = 0x105
+
+priv fn step(kind: u32, a: f32, b: f32) -> bloodandroid.touch.Step { bloodandroid.touch.Step { kind, a, b } }
+
+test "a tap may shake a little" {
+    let f = bloodandroid.touch.Finger.Away
+    assert f.moved(DOWN, 10.0, 20.0) == [step(ui.engine.EV_DOWN, 10.0, 20.0)]
+    assert f.moved(MOVE, 13.0, 24.0) == []
+    assert f.moved(UP, 14.0, 20.0) == [step(ui.engine.EV_UP, 14.0, 20.0)]
+    assert f == .Away
+}
+
+test "a finger that moves too far scrolls and does not tap" {
+    let f = bloodandroid.touch.Finger.Away
+    let _ = f.moved(DOWN, 10.0, 20.0)
+    assert f.moved(MOVE, 10.0, 40.0) == [step(ui.engine.EV_BLUR, 10.0, 20.0), step(ui.engine.EV_SCROLL, 0.0, 20.0)]
+    assert f.moved(MOVE, 10.0, 45.0) == [step(ui.engine.EV_SCROLL, 0.0, 5.0)]
+    assert f.moved(UP, 10.0, 45.0) == []
+    assert f == .Away
+}
+
+test "a second finger or a cancelled gesture ends the press" {
+    for stop in [SECOND_DOWN, CANCEL] {
+        let f = bloodandroid.touch.Finger.Away
+        let _ = f.moved(DOWN, 10.0, 20.0)
+        assert f.moved(stop, 50.0, 60.0) == [step(ui.engine.EV_BLUR, 10.0, 20.0)]
+        assert f.moved(MOVE, 50.0, 60.0) == []
+        assert f.moved(UP, 50.0, 60.0) == []
+    }
+}
+
+test "a finger never seen going down does nothing" {
+    let f = bloodandroid.touch.Finger.Away
+    for action in [MOVE, UP, CANCEL] { assert f.moved(action, 1.0, 2.0) == [] }
+}

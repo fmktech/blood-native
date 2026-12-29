@@ -1,8 +1,9 @@
-/// `bloodandroid`: a game session for Android. It names no C source, so its tests link on a
-/// computer; `bloodapk` adds the C exports and the Android host.
+/// `bloodandroid`: the parts of the Android app that need no Android, so their tests run on a
+/// computer. `blooddroid` in `android/host/` is the app itself.
 Package {
     name: "bloodandroid"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "bloodlights", allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

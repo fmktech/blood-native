@@ -1,0 +1,31 @@
+/// `bloodtext`: shapes, measures and rasterises single lines of text with CoreText and CoreGraphics.
+/// Separate from `bloodhost`, so its tests run on macOS.
+Package {
+    name: "bloodtext"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    test_deps: [Dep { name: "objc", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "CFArrayGetCount", "CFArrayGetValueAtIndex", "CFAttributedStringCreate", "CFDictionaryCreate",
+            "CFDictionaryGetValue", "CFNumberCreate", "CFRelease", "CFStringCreateWithBytes",
+            "CGBitmapContextCreate", "CGBitmapContextGetBytesPerRow", "CGBitmapContextGetData",
+            "CGColorSpaceCreateDeviceGray", "CGColorSpaceRelease", "CGContextClearRect", "CGContextRelease",
+            "CGContextRestoreGState", "CGContextSaveGState", "CGContextScaleCTM",
+            "CGContextSetAllowsAntialiasing", "CGContextSetAllowsFontSmoothing",
+            "CGContextSetAllowsFontSubpixelPositioning", "CGContextSetGrayFillColor",
+            "CGContextSetShouldAntialias", "CGContextSetShouldSubpixelPositionFonts", "CGContextTranslateCTM",
+            "CTFontCopyFontDescriptor", "CTFontCreateCopyWithAttributes", "CTFontCreateUIFontForLanguage",
+            "CTFontCreateWithFontDescriptor", "CTFontDescriptorCreateCopyWithAttributes",
+            "CTFontDescriptorCreateWithAttributes", "CTFontDrawGlyphs", "CTFontGetAscent",
+            "CTFontGetBoundingRectsForGlyphs", "CTFontGetCapHeight", "CTFontGetDescent", "CTFontGetLeading",
+            "CTFontGetSize", "CTFontGetSymbolicTraits", "CTLineCreateWithAttributedString",
+            "CTLineGetBoundsWithOptions", "CTLineGetGlyphRuns", "CTLineGetTypographicBounds",
+            "CTRunGetAttributes", "CTRunGetGlyphCount", "CTRunGetGlyphs", "CTRunGetPositions",
+            "kCFTypeDictionaryKeyCallBacks", "kCFTypeDictionaryValueCallBacks", "kCTFontAttributeName",
+            "kCTFontOpticalSizeAttribute", "kCTFontTraitsAttribute", "kCTFontWeightTrait",
+            "memcpy",
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "CoreGraphics", "CoreText"] }
+    }
+}

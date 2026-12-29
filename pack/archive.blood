@@ -1,0 +1,79 @@
+/// A zip writer for APKs. Upstream's `zip` cannot pad entries, and Android maps the library
+/// straight from the APK, which needs it uncompressed and on a page boundary.
+namespace bloodpack.archive
+
+/// A file to store. `align` is a power of two; the file's bytes start at a multiple of it.
+pub struct Entry {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub align: u64,
+}
+
+/// A zip in the parts that APK signing hashes. `end.offset`, 16 bytes into `end`, is where the
+/// central directory starts.
+pub struct Parts {
+    pub entries: std.bytes.Bytes,
+    pub directory: std.bytes.Bytes,
+    pub end: std.bytes.Bytes,
+}
+
+pub const END_OFFSET: u64 = 16
+/// The extra field zipalign pads with: id, size, the alignment, then zeros.
+const PADDING: u16 = 0xd935
+/// 1 January 1980, the earliest date a zip can hold.
+const DATE: u16 = 0x0021
+
+/// The fields a local header and a directory entry share, from "version needed" to the sizes.
+fn common(mut out: std.bytes.Bytes, e: Entry, crc: u32) {
+    out.push_u16_le(20)
+    // UTF-8 names; method 0, stored.
+    out.push_u16_le(0x0800)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(DATE)
+    out.push_u32_le(crc)
+    out.push_u32_le(e.data.len().to_u32())
+    out.push_u32_le(e.data.len().to_u32())
+    out.push_u16_le(e.path.len().to_u16())
+}
+
+pub fn write(files: Vec<Entry>) -> Parts {
+    let entries = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    for e in files {
+        let start = entries.len()
+        let crc = std.hash.crc32(e.data.view_of())
+        let bare = start + 30 + e.path.len() + 6
+        let pad = (e.align - bare % e.align) % e.align
+        entries.push_u32_le(0x0403_4b50)
+        common(mut entries, e, crc)
+        entries.push_u16_le((6 + pad).to_u16())
+        entries.push_str(e.path)
+        entries.push_u16_le(PADDING)
+        entries.push_u16_le((2 + pad).to_u16())
+        entries.push_u16_le(e.align.to_u16())
+        for _ in 0..pad { entries.push_byte(0) }
+        entries.push_bytes(e.data.view_of())
+
+        directory.push_u32_le(0x0201_4b50)
+        directory.push_u16_le(20)
+        common(mut directory, e, crc)
+        // No extra field, comment, disk number or attributes.
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u32_le(0)
+        directory.push_u32_le(start.to_u32())
+        directory.push_str(e.path)
+    }
+    let end = std.bytes.Bytes.new()
+    end.push_u32_le(0x0605_4b50)
+    end.push_u32_le(0)
+    end.push_u16_le(files.len().to_u16())
+    end.push_u16_le(files.len().to_u16())
+    end.push_u32_le(directory.len().to_u32())
+    end.push_u32_le(entries.len().to_u32())
+    end.push_u16_le(0)
+    Parts { entries: move entries, directory: move directory, end: move end }
+}
