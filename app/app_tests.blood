@@ -175,7 +175,7 @@ priv fn runs_are_placed(surf: ui.ios.Surface<bloodlights.Msg>) {
         if is_cell { continue }
         // Hosts top-align a run they may wrap and centre one they keep on a single line.
         let height = std.simd.f32x4.to_array(r.rect)[3]
-        assert !ui.engine.text_run_is_wrapped(r.align, r.size_milli.to_f32() / 16.0, height)
+        assert !ui.engine.text_run_is_wrapped(r.align, r.size_milli.to_f32() / 64.0, height)
     }
 }
 

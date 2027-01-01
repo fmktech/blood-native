@@ -94,8 +94,8 @@ test "monospaced and tabular faces are refused" {
         for face in [FACE_MONO, FACE_TABULAR_MONO] {
             assert metrics(mut f, 17.0, face) is .None
             assert measure(mut f, b"12", 17.0, face) == 0.0
-            assert extent(mut f, b"12", 272, face) is .None
-            assert raster(mut f, b"12", 272, face, 3.0, 0.0) is .None
+            assert extent(mut f, b"12", 1088, face) is .None
+            assert raster(mut f, b"12", 1088, face, 3.0, 0.0) is .None
         }
         close(move f)
     }
@@ -146,8 +146,8 @@ test "input that cannot be drawn is refused" {
         let infinite: f32 = 1.0 / 0.0
         let broken: [[u8]; 5] = [b"", b"\xFF", b"ab\xC3", b"\xED\xA0\x80", b"\xF8\x88\x80\x80\x80"]
         for text in broken {
-            assert raster(mut f, text, 272, REGULAR, 3.0, 0.0) is .None
-            assert extent(mut f, text, 272, REGULAR) is .None
+            assert raster(mut f, text, 1088, REGULAR, 3.0, 0.0) is .None
+            assert extent(mut f, text, 1088, REGULAR) is .None
             assert measure(mut f, text, 17.0, REGULAR) == 0.0
         }
         for size in [nan, infinite, 0.0, -1.0] {
@@ -155,18 +155,18 @@ test "input that cannot be drawn is refused" {
             assert measure(mut f, b"a", size, REGULAR) == 0.0
         }
         for scale in [nan, infinite, 0.0, -2.0, 1.0e30] {
-            assert raster(mut f, b"a", 272, REGULAR, scale, 0.0) is .None
+            assert raster(mut f, b"a", 1088, REGULAR, scale, 0.0) is .None
         }
         for frac in [nan, infinite, -0.1, 1.1] {
-            assert raster(mut f, b"a", 272, REGULAR, 3.0, frac) is .None
+            assert raster(mut f, b"a", 1088, REGULAR, 3.0, frac) is .None
         }
         assert extent(mut f, b"a", 0, REGULAR) is .None && extent(mut f, b"a", 65536, REGULAR) is .None
         assert raster(mut f, b"a", 0, REGULAR, 3.0, 0.0) is .None
         assert raster(mut f, b"a", 65536, REGULAR, 3.0, 0.0) is .None
         assert raster(mut f, b"a", std.u32.MAX, std.u32.MAX, 3.0, 0.0) is .None
         // An emoji needs colour.
-        assert extent(mut f, b"\xF0\x9F\x92\xA1", 272, REGULAR) is .None
-        assert raster(mut f, b"\xF0\x9F\x92\xA1", 272, REGULAR, 3.0, 0.0) is .None
+        assert extent(mut f, b"\xF0\x9F\x92\xA1", 1088, REGULAR) is .None
+        assert raster(mut f, b"\xF0\x9F\x92\xA1", 1088, REGULAR, 3.0, 0.0) is .None
         close(move f)
     }
 }
@@ -175,10 +175,10 @@ test "huge input is bounded" {
     provide { Core, std.Unsafe } {
         let f = open()
         // Too many bytes, too wide, and too tall.
-        assert raster(mut f, Vec.filled<u8>(MAX_LINE_BYTES + 1, 'a'), 272, REGULAR, 3.0, 0.0) is .None
-        assert raster(mut f, Vec.filled<u8>(2000, 'a'), 272, REGULAR, 3.0, 0.0) is .None
+        assert raster(mut f, Vec.filled<u8>(MAX_LINE_BYTES + 1, 'a'), 1088, REGULAR, 3.0, 0.0) is .None
+        assert raster(mut f, Vec.filled<u8>(2000, 'a'), 1088, REGULAR, 3.0, 0.0) is .None
         assert raster(mut f, b"M", 65535, REGULAR, 3.0, 0.0) is .None
-        assert extent(mut f, Vec.filled<u8>(MAX_LINE_BYTES + 1, 'a'), 272, REGULAR) is .None
+        assert extent(mut f, Vec.filled<u8>(MAX_LINE_BYTES + 1, 'a'), 1088, REGULAR) is .None
         assert measure(mut f, Vec.filled<u8>(MAX_MEASURED_BYTES + 1, 'a'), 17.0, REGULAR) == 0.0
         assert measure(mut f, Vec.filled<u8>(2000, 'a'), 17.0, REGULAR) > 10000.0
         close(move f)
@@ -190,7 +190,7 @@ test "text without ink keeps its advance" {
         let f = open()
         let l = drawn(mut f, b"  ", 17.0, REGULAR, 3.0)?
         assert l.width == 0 && l.height == 0 && l.coverage.is_empty()
-        let .Some(e) = extent(mut f, b"  ", 272, REGULAR) else { fail std.NotFound {} }
+        let .Some(e) = extent(mut f, b"  ", 1088, REGULAR) else { fail std.NotFound {} }
         assert e.advance == measure(mut f, b"  ", 17.0, REGULAR) && e.advance > 0.0 && e.ink_w == 0.0
         close(move f)
     }
@@ -222,9 +222,9 @@ test "short cap-trimmed runs are centred on their ink" {
 test "a pen's fraction moves glyphs over pixel edges" {
     provide { Core, std.Unsafe } {
         let f = open()
-        let .Some(at_zero) = raster(mut f, b"128", 576, BOLD, 3.0, 0.0) else { fail std.NotFound {} }
-        let .Some(at_half) = raster(mut f, b"128", 576, BOLD, 3.0, 0.5) else { fail std.NotFound {} }
-        let .Some(at_one) = raster(mut f, b"128", 576, BOLD, 3.0, 1.0) else { fail std.NotFound {} }
+        let .Some(at_zero) = raster(mut f, b"128", 2304, BOLD, 3.0, 0.0) else { fail std.NotFound {} }
+        let .Some(at_half) = raster(mut f, b"128", 2304, BOLD, 3.0, 0.5) else { fail std.NotFound {} }
+        let .Some(at_one) = raster(mut f, b"128", 2304, BOLD, 3.0, 1.0) else { fail std.NotFound {} }
         assert at_zero.coverage != at_half.coverage
         // A whole pixel moves the bitmap and leaves it as it was.
         assert at_one.left == at_zero.left + 1 && at_one.coverage == at_zero.coverage
@@ -332,10 +332,10 @@ test "the app's centred text is pixel-equal to upstream's" {
 
 /// Every path that makes CoreFoundation objects, including the refused ones.
 priv fn use_everything(mut f: Fonts, turn: u32) needs { Core, std.Unsafe } {
-    let _ = extent(mut f, b"New game", 288, SEMIBOLD)
-    let _ = raster(mut f, b"New game", 288, SEMIBOLD, 3.0, 0.5)
-    let _ = extent(mut f, b"\xF0\x9F\x92\xA1", 272, REGULAR)
-    let _ = raster(mut f, b"ab\xC3", 272, REGULAR, 3.0, 0.0)
+    let _ = extent(mut f, b"New game", 1152, SEMIBOLD)
+    let _ = raster(mut f, b"New game", 1152, SEMIBOLD, 3.0, 0.5)
+    let _ = extent(mut f, b"\xF0\x9F\x92\xA1", 1088, REGULAR)
+    let _ = raster(mut f, b"ab\xC3", 1088, REGULAR, 3.0, 0.0)
     let _ = raster(mut f, b"M", 65535, REGULAR, 3.0, 0.0)
     let _ = measure(mut f, b"Moves", 14.0, MEDIUM)
     // More sizes than the cache holds, so that it evicts.
