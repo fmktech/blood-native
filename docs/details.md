@@ -12,7 +12,7 @@ Earlier versions used upstream's hosts and renderers: Objective-C on iOS, C on A
 
 ## Run it on iOS
 
-You need macOS 15 or later on Apple silicon, full Xcode with an iOS simulator runtime, and Blood 0.0.25 in `~/.blood`.
+You need macOS 15 or later on Apple silicon, full Xcode with an iOS simulator runtime, and Blood 0.0.29 in `~/.blood`.
 
 ```sh
 ./run sim --fresh   # build, install and launch in a simulator named "BloodLights POC"
@@ -79,7 +79,7 @@ In the iOS 26.3 simulator, with touches sent by XCUITest to screen coordinates:
 - A generated board was solved tap by tap to the win message. Further taps then change nothing.
 - A drag does not toggle a cell.
 
-The 121 Blood tests, for all platforms, also cover the rules, including that 500 generated boards are all solvable according to a
+The 122 Blood tests, for all platforms, also cover the rules, including that 500 generated boards are all solvable according to a
 separate solver, and the UI at three screen sizes without a simulator.
 
 **The renderer** was compared with upstream's on six saved boards. Whole screenshots, text included, had no
@@ -121,7 +121,7 @@ The game runs on an x86-64 Android 14 emulator that translates arm64 code. It ha
 
 ### What to install
 
-To build the signed APK (`./run android --build-only`): Blood 0.0.25 in `~/.blood`, and `clang`, `opt`, `llc` and `llvm-link` from one
+To build the signed APK (`./run android --build-only`): Blood 0.0.29 in `~/.blood`, and `clang`, `opt`, `llc` and `llvm-link` from one
 LLVM version, tested with 22.1, on the `PATH` (Arch: `pacman -S clang llvm`). No Android SDK, NDK or JDK.
 
 For the rest, in `ANDROID_HOME` or `~/Android/Sdk`:
@@ -167,7 +167,8 @@ The app calls no Java. That has a price:
 - It targets API 34. From 35 on, Android 15 draws apps under the system bars, and only Java can ask how large those are. The bars
   come from `onContentRectChanged`.
 
-The library is built for size, which makes it 39% smaller than the version with Java calls (617 KB, was 1,012 KB).
+The library is built for size, which made it 39% smaller than the version with Java calls (617 KB, was 1,012 KB, both with Blood
+0.0.25). With Blood 0.0.29 it is 665 KB.
 
 #### Building without the NDK
 
@@ -234,9 +235,10 @@ The version with Java calls. No JNI, EGL or OpenGL error was logged by its final
 - Against upstream's C host , with the same board and without insets: text differs by at most 1 of 255 levels. 417 of
   2.4 million pixels, on the edges of boxes, differ by more than 8, at most by 34. The C host ignores the insets, so its board sits higher.
 
-## Limits and surprises in Blood 0.0.25
+## Limits and surprises in Blood
 
-We hit no bug that stopped the project. These needed a workaround:
+We hit no bug that stopped the project. These needed a workaround. We found them in Blood 0.0.25 and kept the workarounds; whether
+0.0.29 still needs each of them is not checked.
 
 | Limit | What we did |
 |---|---|
@@ -250,6 +252,7 @@ We hit no bug that stopped the project. These needed a workaround:
 | `pkg/objc` as a dependency makes a bare `blood check` refuse 7 of its own definitions: it "needs `std.Unsafe`, which an external dependency may never hold". | Check our folders by path. We do not use those definitions. |
 | A trap in a Metal completion handler ends the app, because it runs on Metal's thread. | The handler only signals that the frame is done. |
 | There are no imports, so names are written in full. | Accept the wordy host code. |
+| Blood 0.0.26 changed `TextRun.size_milli` from 1/16 to 1/64 of a point, and the compiler cannot notice. | `text.SIZE_UNITS` holds the unit. |
 
 One is Apple's: `objc_getProtocol("UIApplicationDelegate")` returns nil on iOS 26.3, so the delegate class does not
 declare that protocol.

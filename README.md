@@ -6,7 +6,7 @@ JavaScript engine and no web view: Blood compiles to arm64 and draws with Metal 
 to WebAssembly.
 
 **This is a proof of concept, not a framework yet.** It holds one app, a 5x5 Lights Out game called Blood Lights, and the three hosts it
-runs on. Blood itself is pre-alpha; this repository is pinned to 0.0.25. It is not affiliated with the Blood project.
+runs on. Blood itself is pre-alpha; this repository is pinned to 0.0.29. It is not affiliated with the Blood project.
 
 [![Blood Lights being played on an iOS simulator, an Android emulator and in a browser, side by side](docs/video/ios-android-web.gif)](docs/video/ios-android-web.mp4)
 
@@ -43,7 +43,7 @@ use the APK for test installs only.
 
 ## Run it
 
-You need Blood 0.0.25 in `~/.blood`.
+You need Blood 0.0.29 in `~/.blood`.
 
 **Android** (tested on Linux). Building needs LLVM 22's `clang`, `opt`, `llc` and `llvm-link` on the `PATH`. The emulator and `adb` come from
 the Android SDK; see [what to install](docs/details.md#what-to-install).
