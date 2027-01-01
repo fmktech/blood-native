@@ -135,6 +135,9 @@ const WRAP_RATIO: f32 = 2.2
 /// The longest text that is centred on its ink instead of its advance.
 const MAX_OPTICAL_BYTES: u64 = 16
 
+/// Text sizes from `ui` are in 1/64 of a point.
+pub const SIZE_UNITS: f64 = 64.0
+
 @derive(Copy)
 priv struct CachedFont { size_milli: u32, face: u32, font: Ref }
 
@@ -285,7 +288,7 @@ pub fn place(e: Extent, rect: [f32; 4], size_milli: u32, align: u32, text_len: u
     let h = rect[3]
     if w <= 1.0 || h <= 1.0 || !(scale > 0.0) || !std.f32.is_finite(scale) { return .None }
     let trimmed = (align & TRIM_CAP) != 0
-    if !trimmed && h > size_milli.to_f32() / 16.0 * WRAP_RATIO { return .None }
+    if !trimmed && h > size_milli.to_f32() / SIZE_UNITS.to_f32() * WRAP_RATIO { return .None }
     let room = w.to_f64()
     let advance = e.advance.to_f64()
     if advance > room + 1.0 && w > 20.0 { return .None }
@@ -318,10 +321,10 @@ pub fn place(e: Extent, rect: [f32; 4], size_milli: u32, align: u32, text_len: u
     .Some(Pen { x: whole.to_i32(), y: line.to_i32(), frac: (pixels - whole).to_f32() })
 }
 
-/// `size_pt` in sixteenths of a point, from 1 to 65535, or 0 when it is not positive and finite.
+/// `size_pt` in `SIZE_UNITS`, from 1 to 65535, or 0 when it is not positive and finite.
 priv fn quantise(size_pt: f32) -> u32 {
     if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0 }
-    std.num.clamp<u32>((size_pt.to_f64() * 16.0 + 0.5).to_u32(), 1, 65535)
+    std.num.clamp<u32>((size_pt.to_f64() * SIZE_UNITS + 0.5).to_u32(), 1, 65535)
 }
 
 /// The font for `face`, borrowed from the cache.
@@ -330,7 +333,7 @@ priv fn cached_font(mut f: Fonts, size_milli: u32, face: u32) -> Option<Ref> nee
     for item in f.items {
         if item.size_milli == size_milli && item.face == face { return .Some(item.font) }
     }
-    let size = std.num.max<f64>(size_milli.to_f64() / 16.0, 6.0)
+    let size = std.num.max<f64>(size_milli.to_f64() / SIZE_UNITS, 6.0)
     let .Some(font) = make_font(size, face) else { return .None }
     let item = CachedFont { size_milli, face, font }
     if f.items.len() < MAX_FONTS {

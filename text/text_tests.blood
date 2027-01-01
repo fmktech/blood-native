@@ -67,9 +67,9 @@ test "metrics equal upstream's" {
     }
 }
 
-test "sizes are rounded to a sixteenth of a point" {
-    assert quantise(17.0) == 272
-    assert quantise(17.03) == 272 && quantise(17.04) == 273
+test "sizes are rounded to a 64th of a point" {
+    assert quantise(17.0) == 1088
+    assert quantise(17.007) == 1088 && quantise(17.008) == 1089
     assert quantise(0.001) == 1 && quantise(1.0e9) == 65535
     assert quantise(0.0) == 0 && quantise(-3.0) == 0 && quantise(0.0 / 0.0) == 0 && quantise(1.0 / 0.0) == 0
 }
@@ -199,24 +199,24 @@ test "text without ink keeps its advance" {
 test "a pen follows the alignment and keeps its fraction" {
     let e = extent_of(50.0, 1.0, 40.0)
     // The baseline is 5 + (20 + 10 - 2) / 2 = 19 points down.
-    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, LEFT, 4, 2.0) == pen(20, 38, 0.0)
-    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, CENTER, 4, 2.0) == pen(71, 38, 0.0)
-    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, RIGHT, 4, 2.0) == pen(122, 38, 0.0)
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 640, LEFT, 4, 2.0) == pen(20, 38, 0.0)
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 640, CENTER, 4, 2.0) == pen(71, 38, 0.0)
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 640, RIGHT, 4, 2.0) == pen(122, 38, 0.0)
     // 10.25 * 3 = 30.75, and 19.125 * 3 = 57.375.
-    assert place(e, [10.25, 5.125, 101.0, 20.0], 160, LEFT, 4, 3.0) == pen(30, 57, 0.75)
+    assert place(e, [10.25, 5.125, 101.0, 20.0], 640, LEFT, 4, 3.0) == pen(30, 57, 0.75)
     // Left of the screen the fraction still counts to the right.
-    assert place(e, [-0.25, 5.0, 101.0, 20.0], 160, LEFT, 4, 3.0) == pen(-1, 57, 0.25)
+    assert place(e, [-0.25, 5.0, 101.0, 20.0], 640, LEFT, 4, 3.0) == pen(-1, 57, 0.25)
     // The backdrop bits of `TextRun.align` change nothing.
-    assert place(e, [10.0, 5.0, 101.0, 20.0], 160, CENTER + 32, 4, 2.0) == pen(71, 38, 0.0)
+    assert place(e, [10.0, 5.0, 101.0, 20.0], 640, CENTER + 32, 4, 2.0) == pen(71, 38, 0.0)
 }
 
 test "short cap-trimmed runs are centred on their ink" {
     let e = extent_of(50.0, 3.0, 40.0)
     // The baseline is (52 + 7) / 2 = 29.5 points down. Ink: (100 - 40) / 2 - 3 = 27. Advance: 25.
-    assert place(e, [0.0, 0.0, 100.0, 52.0], 160, CENTER_CAP, 16, 2.0) == pen(54, 59, 0.0)
-    assert place(e, [0.0, 0.0, 100.0, 52.0], 160, CENTER_CAP, 17, 2.0) == pen(50, 59, 0.0)
+    assert place(e, [0.0, 0.0, 100.0, 52.0], 640, CENTER_CAP, 16, 2.0) == pen(54, 59, 0.0)
+    assert place(e, [0.0, 0.0, 100.0, 52.0], 640, CENTER_CAP, 17, 2.0) == pen(50, 59, 0.0)
     let inkless = extent_of(50.0, 0.0, 0.0)
-    assert place(inkless, [0.0, 0.0, 100.0, 52.0], 160, CENTER_CAP, 4, 2.0) == pen(50, 59, 0.0)
+    assert place(inkless, [0.0, 0.0, 100.0, 52.0], 640, CENTER_CAP, 4, 2.0) == pen(50, 59, 0.0)
 }
 
 test "a pen's fraction moves glyphs over pixel edges" {
@@ -235,43 +235,43 @@ test "a pen's fraction moves glyphs over pixel edges" {
 test "runs upstream would wrap, truncate or skip have no pen" {
     let e = extent_of(50.0, 1.0, 40.0)
     // At 10 points a run wraps when it is taller than 22.
-    assert place(e, [0.0, 0.0, 100.0, 22.0], 160, LEFT, 4, 2.0) is .Some(_)
-    assert place(e, [0.0, 0.0, 100.0, 22.1], 160, LEFT, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 100.0, 22.0], 640, LEFT, 4, 2.0) is .Some(_)
+    assert place(e, [0.0, 0.0, 100.0, 22.1], 640, LEFT, 4, 2.0) is .None
     // One point of overflow is allowed, and boxes up to 20 points wide never truncate.
-    assert place(e, [0.0, 0.0, 49.0, 20.0], 160, CENTER, 4, 2.0) == pen(0, 28, 0.0)
-    assert place(e, [0.0, 0.0, 48.9, 20.0], 160, CENTER, 4, 2.0) is .None
-    assert place(e, [0.0, 0.0, 20.0, 20.0], 160, CENTER, 4, 2.0) is .Some(_)
-    assert place(e, [0.0, 0.0, 1.0, 20.0], 160, LEFT, 4, 2.0) is .None
-    assert place(e, [0.0, 0.0, 100.0, 0.0], 160, LEFT, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 49.0, 20.0], 640, CENTER, 4, 2.0) == pen(0, 28, 0.0)
+    assert place(e, [0.0, 0.0, 48.9, 20.0], 640, CENTER, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 20.0, 20.0], 640, CENTER, 4, 2.0) is .Some(_)
+    assert place(e, [0.0, 0.0, 1.0, 20.0], 640, LEFT, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 100.0, 0.0], 640, LEFT, 4, 2.0) is .None
     let nan: f32 = 0.0 / 0.0
-    assert place(e, [nan, 0.0, 100.0, 20.0], 160, LEFT, 4, 2.0) is .None
-    assert place(e, [0.0, 0.0, 100.0, 20.0], 160, LEFT, 4, nan) is .None
+    assert place(e, [nan, 0.0, 100.0, 20.0], 640, LEFT, 4, 2.0) is .None
+    assert place(e, [0.0, 0.0, 100.0, 20.0], 640, LEFT, 4, nan) is .None
 }
 
 test "a pen far off the screen is refused" {
     let e = extent_of(50.0, 1.0, 40.0)
     let limit: f32 = 1000000.0
     // At scale 1 the baseline of a 20 point box is a few pixels below its top.
-    assert place(e, [limit, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
-    assert place(e, [limit + 1.0, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
-    assert place(e, [-limit, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
-    assert place(e, [-limit - 1.0, 0.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
-    assert place(e, [0.0, limit - 100.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
-    assert place(e, [0.0, limit, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
-    assert place(e, [0.0, -limit, 100.0, 20.0], 160, LEFT, 4, 1.0) is .Some(_)
-    assert place(e, [0.0, -limit - 100.0, 100.0, 20.0], 160, LEFT, 4, 1.0) is .None
+    assert place(e, [limit, 0.0, 100.0, 20.0], 640, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [limit + 1.0, 0.0, 100.0, 20.0], 640, LEFT, 4, 1.0) is .None
+    assert place(e, [-limit, 0.0, 100.0, 20.0], 640, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [-limit - 1.0, 0.0, 100.0, 20.0], 640, LEFT, 4, 1.0) is .None
+    assert place(e, [0.0, limit - 100.0, 100.0, 20.0], 640, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [0.0, limit, 100.0, 20.0], 640, LEFT, 4, 1.0) is .None
+    assert place(e, [0.0, -limit, 100.0, 20.0], 640, LEFT, 4, 1.0) is .Some(_)
+    assert place(e, [0.0, -limit - 100.0, 100.0, 20.0], 640, LEFT, 4, 1.0) is .None
     // The limit is in pixels.
-    assert place(e, [limit / 2.0, 0.0, 100.0, 20.0], 160, LEFT, 4, 3.0) is .None
+    assert place(e, [limit / 2.0, 0.0, 100.0, 20.0], 640, LEFT, 4, 3.0) is .None
     // Past `i32`, and past `f32` once scaled.
     for far: f32 in [3.0e9f32, 1.0e38, 3.0e38] {
         for scale: f32 in [1.0f32, 3.0] {
-            assert place(e, [far, 0.0, 100.0, 20.0], 160, LEFT, 4, scale) is .None
-            assert place(e, [-far, 0.0, 100.0, 20.0], 160, CENTER, 4, scale) is .None
-            assert place(e, [0.0, far, 100.0, 20.0], 160, LEFT, 4, scale) is .None
-            assert place(e, [0.0, -far, 100.0, 20.0], 160, LEFT, 4, scale) is .None
+            assert place(e, [far, 0.0, 100.0, 20.0], 640, LEFT, 4, scale) is .None
+            assert place(e, [-far, 0.0, 100.0, 20.0], 640, CENTER, 4, scale) is .None
+            assert place(e, [0.0, far, 100.0, 20.0], 640, LEFT, 4, scale) is .None
+            assert place(e, [0.0, -far, 100.0, 20.0], 640, LEFT, 4, scale) is .None
         }
     }
-    assert place(e, [0.0, 0.0, 3.0e38, 20.0], 160, CENTER, 4, 3.0) is .None
+    assert place(e, [0.0, 0.0, 3.0e38, 20.0], 640, CENTER, 4, 3.0) is .None
 }
 
 /// FNV-1a over a placed line: its box on the screen, then its coverage.

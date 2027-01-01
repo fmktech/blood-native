@@ -50,6 +50,9 @@ pub fn place(rect: [f32; 4], align: u8, shape: Shape, metrics: Metrics, scale: f
     (x.to_i32() + shape.left, baseline.to_i32() - shape.baseline)
 }
 
+/// A line's size in dp. `ui` counts in 1/64.
+pub fn size(run: ui.engine.TextRun) -> f32 { run.size_milli.to_f32() / 64.0 }
+
 /// Whether text in this colour can be seen. The game's cells carry their names in clear ink.
 pub fn visible(run: ui.engine.TextRun) -> bool { run.rgba[3] != 0 && run.byte_len != 0 }
 

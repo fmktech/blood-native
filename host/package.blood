@@ -17,7 +17,7 @@ Package {
             "app_screen_dealloc", "app_screen_layer_class", "app_screen_layout", "app_screen_moved",
             "app_screen_tick", "app_session_frame", "app_session_route", "app_touches_began",
             "app_touches_cancelled", "app_touches_ended", "app_touches_moved", "blood_app_main",
-            "blood_last_trap_code", "blood_last_trap_msg", "blood_ui_a11y_update", "blood_ui_font_metrics",
+            "blood_last_trap_code", "blood_last_trap_msg", "blood_ui_a11y_update", "blood_ui_field_offsets", "blood_ui_font_metrics",
             "blood_ui_measure_text", "blood_ui_present_frame", "bottomAnchor", "bounds", "CACurrentMediaTime",
             "CADisplayLink", "CAMetalLayer", "CGColorSpaceCreateWithName", "CGColorSpaceRelease",
             "class_addMethod", "class_addProtocol", "colorAttachments", "colorWithRed:green:blue:alpha:",

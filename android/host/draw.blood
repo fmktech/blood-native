@@ -236,7 +236,7 @@ fn find_word(mut r: Renderer, faces: [bloodandroid.font.Face], run: ui.engine.Te
             return .Some(i)
         }
     }
-    let size = run.size_milli.to_f32() / 16.0
+    let size = bloodandroid.frame.size(run)
     let face = bloodandroid.frame.face_at(run.face.to_u64()) ?? return .None
     let picture = bloodandroid.font.paint(faces[face], line, size * scale) ?? return .None
     let metrics = bloodandroid.font.metrics(faces[face], size)

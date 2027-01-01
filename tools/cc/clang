@@ -1,3 +1,7 @@
 #!/bin/sh
 # BLOOD_CC for Android: the system's clang. Blood insists on an ld.lld next to it.
+# Blood compiles its table of function names without LTO, to machine code that `ld.lld` here could not merge.
+for a in "$@"; do
+    if [ "$a" = -c ]; then exec clang -flto=full "$@"; fi
+done
 exec clang "$@"

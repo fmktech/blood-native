@@ -14,7 +14,7 @@ pub const BUNDLE_ID: str = "dev.local.bloodlights"
 /// The app's executable name inside the .app directory.
 pub const APP_NAME: str = "BloodLights"
 /// The Blood compiler release this project is pinned to.
-pub const BLOOD_VERSION: str = "0.0.25"
+pub const BLOOD_VERSION: str = "0.0.29"
 
 /// Frameworks the host links against.
 pub const FRAMEWORKS: [str; 7] = [

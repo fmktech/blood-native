@@ -1,5 +1,5 @@
 /// The view the game is drawn in: a `UIView` subclass over a `CAMetalLayer`, its display link, touch
-/// handling, accessibility elements, and the four `blood_ui_*` callbacks `ui` draws through.
+/// handling, accessibility elements, and the five `blood_ui_*` callbacks `ui` draws through.
 ///
 /// It replaces upstream `pkg/ui/ios/BloodViewController.m` for an app that has only buttons. The
 /// keyboard, text fields, input methods, hover, hardware keys, drag handlers and images are left out,
@@ -419,6 +419,11 @@ pub fn font_metrics(host: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 {
         ui.FONT_METRICS_LEN
     }
 }
+
+/// Where the caret can stand in a text field, which the game does not have. 0 makes `ui` measure the text instead, as
+/// with upstream's hosts.
+@export("blood_ui_field_offsets")
+pub fn field_offsets(host: u64, text: [u8], size_pt: f32, face: u64, bytes: [u64], mut out: [f32]) -> u64 { 0 }
 
 /// Draws one frame. `ui.ios` never sets `flags` or a sidebar, so a frame that has them is refused.
 @export("blood_ui_present_frame")

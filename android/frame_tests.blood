@@ -13,7 +13,7 @@ priv fn quad(kind: u32, flags: u32, clip: f32, shadow: f32) -> ui.engine.QuadIns
 priv fn line(face: u8, align: u8, alpha: u8) -> ui.engine.TextRun {
     ui.engine.TextRun {
         rect: lanes(10.0, 20.0, 100.0, 30.0), clip: lanes(0.0, 0.0, 0.0, 0.0), byte_off: 2, byte_len: 5
-        size_milli: 256, face, align, rgba: [255, 255, 255, alpha], shift: std.simd.f32x2.from_array([0.0, 0.0]), loose: 0.0, fade_y: 0.0
+        size_milli: 1024, face, align, rgba: [255, 255, 255, alpha], shift: std.simd.f32x2.from_array([0.0, 0.0]), loose: 0.0, fade_y: 0.0
     }
 }
 
@@ -53,4 +53,8 @@ test "everything else is refused by name" {
         assert bloodandroid.frame.refuse([], [r], 7, NONE) is .Some(_)
     }
     assert bloodandroid.frame.refuse([], [line(0, 0, 255)], 6, NONE) is .Some(_)
+}
+
+test "text sizes are in the unit `ui` writes them in" {
+    assert bloodandroid.frame.size(line(0, 0, 255)) == 16.0
 }
